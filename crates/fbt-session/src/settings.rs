@@ -54,6 +54,45 @@ pub enum EncryptionPolicy {
     Disabled,
 }
 
+/// The seeding limits of a session: the share ratio and the total seeding
+/// time an auto-managed seed is allowed ([`Settings::seed_ratio_limit`],
+/// [`Settings::seed_time_limit`], changed at runtime with
+/// [`Session::set_seed_limits`](crate::Session::set_seed_limits)).
+///
+/// An auto-managed seed that reaches the ratio pauses, leaves the queue's
+/// control (so resuming it seeds on) and emits
+/// [`Event::SeedLimitReached`](crate::Event::SeedLimitReached); the same for
+/// the seeding time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct SeedLimits {
+    /// The share ratio: `total_uploaded / max(total_downloaded,
+    /// total_wanted)`, so a torrent added complete counts its whole size as
+    /// downloaded. `None` is no limit. Finite and not negative.
+    pub ratio: Option<f64>,
+    /// The total seeding time ([`TorrentStatus::seeding_time`](crate::TorrentStatus::seeding_time)).
+    /// `None` is no limit.
+    pub time: Option<Duration>,
+}
+
+impl SeedLimits {
+    /// A pair of limits: `ratio` and `time`.
+    pub fn new(ratio: Option<f64>, time: Option<Duration>) -> Self {
+        SeedLimits { ratio, time }
+    }
+
+    /// Checks the ratio is finite and not negative; the error names the
+    /// field.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.ratio.is_some_and(|r| !r.is_finite() || r < 0.0) {
+            return Err("seed_ratio_limit must be finite and not negative".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// Tunables for a session and its torrents.
 ///
 /// Build with [`Settings::default`] and assign the fields to change.
@@ -457,11 +496,15 @@ pub struct Settings {
     /// [`Event::SeedLimitReached`](crate::Event::SeedLimitReached) (`None`,
     /// the default: no limit). The ratio is `total_uploaded / max(
     /// total_downloaded, total_wanted)`, so a torrent added complete counts
-    /// its whole size as downloaded. Finite and not negative.
+    /// its whole size as downloaded. Finite and not negative. Changed at
+    /// runtime with
+    /// [`Session::set_seed_limits`](crate::Session::set_seed_limits).
     pub seed_ratio_limit: Option<f64>,
     /// An auto-managed seed that has seeded this long in all
     /// ([`TorrentStatus::seeding_time`](crate::TorrentStatus::seeding_time))
-    /// stops likewise (`None`, the default: no limit).
+    /// stops likewise (`None`, the default: no limit). Changed at runtime
+    /// with
+    /// [`Session::set_seed_limits`](crate::Session::set_seed_limits).
     pub seed_time_limit: Option<Duration>,
     /// Answer peers' BEP 52 `hash request`s (the default, `true`). With it
     /// off this session refuses every incoming one with `hash reject`, even
@@ -580,15 +623,24 @@ impl Settings {
                 "dht_bootstrap_nodes entries must be host:port, got {bad:?}"
             ));
         }
-        if self
-            .seed_ratio_limit
-            .is_some_and(|r| !r.is_finite() || r < 0.0)
-        {
-            return Err("seed_ratio_limit must be finite and not negative".to_owned());
-        }
+        self.seed_limits().validate()?;
         self.queue.validate()?;
         self.proxy.validate().map_err(|e| format!("proxy: {e}"))?;
         self.read_ahead.validate()
+    }
+
+    /// The seeding limits as a [`SeedLimits`]:
+    /// [`seed_ratio_limit`](Self::seed_ratio_limit) and
+    /// [`seed_time_limit`](Self::seed_time_limit).
+    pub fn seed_limits(&self) -> SeedLimits {
+        SeedLimits::new(self.seed_ratio_limit, self.seed_time_limit)
+    }
+
+    /// Assigns the fields [`seed_limits`](Self::seed_limits) reads;
+    /// everything else is left as it is.
+    pub fn set_seed_limits(&mut self, limits: SeedLimits) {
+        self.seed_ratio_limit = limits.ratio;
+        self.seed_time_limit = limits.time;
     }
 
     /// The runtime network settings this session starts with: the proxy and

@@ -356,9 +356,10 @@
 //! [`TorrentHandle::set_queue_position`] and
 //! [`TorrentHandle::set_auto_managed`] change one torrent, and
 //! [`TorrentStatus::queue_position`] reports its place. Seed limits are off
-//! by default: an auto-managed seed that reaches
-//! [`Settings::seed_ratio_limit`] or [`Settings::seed_time_limit`] pauses,
-//! stops being auto-managed and emits [`Event::SeedLimitReached`].
+//! by default and change at runtime with
+//! [`Session::set_seed_limits`] ([`SeedLimits`]): an auto-managed seed that
+//! reaches [`Settings::seed_ratio_limit`] or [`Settings::seed_time_limit`]
+//! pauses, stops being auto-managed and emits [`Event::SeedLimitReached`].
 //!
 //! # Moving, renaming and skipped files
 //!
@@ -494,8 +495,8 @@ pub use fbt_session::{
     MAX_SESSION_TORRENTS, MapMethod, MapProtocol, MixedMode, MoveMode, MutableItem,
     NetworkSettings, NodeId, NodeInfo, PeerClassLimits, PeerSource, PeerStatus, Priority,
     ProxyConfig, ProxyError, ProxyKind, ProxyState, QueueSettings, RateLimit, ReadAhead,
-    RemoveMode, ResumeError, SeedChokingAlgorithm, Session, SessionError, SessionState, Settings,
-    StorageError, StreamError, TorrentHandle, TorrentSource, TorrentState, TorrentStatus,
+    RemoveMode, ResumeError, SeedChokingAlgorithm, SeedLimits, Session, SessionError, SessionState,
+    Settings, StorageError, StreamError, TorrentHandle, TorrentSource, TorrentState, TorrentStatus,
     TrackerStatus, Transport,
 };
 pub use fbt_tracker::{RedirectPolicy, TrackerConfig, TrackerError};

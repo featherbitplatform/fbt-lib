@@ -114,7 +114,7 @@ pub use resume::{
 pub use session::{AddTorrent, Priority, RemoveMode, Session, TorrentSource};
 pub use settings::{
     DEFAULT_DHT_BOOTSTRAP, EncryptionPolicy, MAX_DISK_THREADS, MAX_METADATA_SIZE, NetworkSettings,
-    Settings,
+    SeedLimits, Settings,
 };
 pub use status::{FileStatus, PeerStatus, TorrentState, TorrentStatus, TrackerStatus};
 pub use storage::{CacheStats, FileStamp, MoveMode, StorageError};
