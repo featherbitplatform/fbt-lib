@@ -1380,21 +1380,19 @@ impl Session {
 
     /// Replaces the seeding limits ([`Settings::seed_ratio_limit`],
     /// [`Settings::seed_time_limit`]). The new limits are used from the next
-    /// status tick of each torrent; a torrent an earlier limit already
-    /// stopped stays stopped. Fails with
+    /// status tick of each torrent, and a torrent an earlier limit already
+    /// stopped stays stopped. An idle seeding torrent with no peers ticks
+    /// only every [`Settings::idle_status_interval`] (5 s by default), so
+    /// it may take up to that long to notice a change. Fails with
     /// [`SessionError::InvalidSettings`] for a ratio that is not finite or
     /// is negative.
     pub fn set_seed_limits(&self, limits: SeedLimits) -> Result<(), SessionError> {
         limits.validate().map_err(SessionError::InvalidSettings)?;
         let shared = &self.inner.shared;
-        let mut current = shared
+        *shared
             .seed_limits
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *current == limits {
-            return Ok(());
-        }
-        *current = limits;
+            .unwrap_or_else(PoisonError::into_inner) = limits;
         Ok(())
     }
 

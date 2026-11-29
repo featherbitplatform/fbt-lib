@@ -518,7 +518,7 @@ pub struct Settings {
 impl Settings {
     /// Checks the values `Session::new` cannot work with; the error names
     /// the field.
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         let non_zero = [
             ("peer_idle_timeout", self.peer_idle_timeout),
             ("keepalive_interval", self.keepalive_interval),
