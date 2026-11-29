@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `curve25519-dalek` 5.1.0 (through `ed25519-dalek`, for the DHT's signed items), which fixes RUSTSEC-2026-0620. ([#NN](https://github.com/featherbitplatform/fbt-lib/pull/NN))
+
 ## [0.13.0] - 2026-11-26
 
 ### Added
