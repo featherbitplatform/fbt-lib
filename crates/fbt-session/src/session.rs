@@ -28,7 +28,7 @@ use crate::netstack::NetStack;
 use crate::proxy_health::{ProxyHealth, build_failed_state, classify, spawn as spawn_proxy_health};
 use crate::queue::{QueueEntry, QueueSettings, is_slow, plan, running_since};
 use crate::resume::{ResumeError, ResumeState, SessionState, decode_resume};
-use crate::settings::{NetworkSettings, Settings};
+use crate::settings::{NetworkSettings, SeedLimits, Settings};
 use crate::status::TorrentStatus;
 use crate::storage::cache::{CacheBudget, CacheStats};
 use crate::storage::{FsStorage, Storage};
@@ -239,6 +239,8 @@ pub(crate) struct Shared {
     pub queue: Mutex<QueueSettings>,
     /// Wakes the queue scheduler for a pass now.
     pub queue_dirty: Notify,
+    /// The seeding limits ([`Session::set_seed_limits`]).
+    pub seed_limits: Mutex<SeedLimits>,
 }
 
 /// BEP 55 holepunch messages handled, over every torrent of the session.
@@ -340,6 +342,14 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// The seeding limits' current value.
+    pub(crate) fn seed_limits(&self) -> SeedLimits {
+        *self
+            .seed_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A `Shared` for unit tests of the torrent actors and the session helpers:
@@ -352,6 +362,7 @@ impl Shared {
         let (net_gen, _) = watch::channel(stack.generation);
         let proxy_health =
             ProxyHealth::new(ProxyState::NotSet, events.clone(), net_gen.subscribe());
+        let seed_limits = settings.seed_limits();
         Arc::new(Shared {
             settings: Arc::new(settings),
             peer_id: PeerId::generate(),
@@ -371,6 +382,7 @@ impl Shared {
             bans: Mutex::new(BanList::default()),
             queue: Mutex::new(QueueSettings::default()),
             queue_dirty: Notify::new(),
+            seed_limits: Mutex::new(seed_limits),
         })
     }
 }
@@ -1056,6 +1068,7 @@ impl Session {
         bandwidth.spawn_rebalance();
         let external_ip = Arc::new(ExternalIp::new(events.clone()));
         let queue = Mutex::new(settings.queue.clone());
+        let seed_limits = Mutex::new(settings.seed_limits());
         // Everything a session sends with lives in one stack, built here as
         // generation 1. The proxy is classified first (F2), so `build` knows
         // whether to bind UDP (a relay that came back) or nothing (a proxy
@@ -1088,6 +1101,7 @@ impl Session {
             bans: Mutex::new(BanList::default()),
             queue,
             queue_dirty: Notify::new(),
+            seed_limits,
         });
         let inner = Arc::new(SessionInner {
             shared: Arc::clone(&shared),
@@ -1362,6 +1376,31 @@ impl Session {
     /// [`set_queue_settings`](Self::set_queue_settings).
     pub fn queue_settings(&self) -> QueueSettings {
         self.inner.shared.queue_settings()
+    }
+
+    /// Replaces the seeding limits ([`Settings::seed_ratio_limit`],
+    /// [`Settings::seed_time_limit`]). The new limits are used from the next
+    /// status tick of each torrent, and a torrent an earlier limit already
+    /// stopped stays stopped. An idle seeding torrent with no peers ticks
+    /// only every [`Settings::idle_status_interval`] (5 s by default), so
+    /// it may take up to that long to notice a change. Fails with
+    /// [`SessionError::InvalidSettings`] for a ratio that is not finite or
+    /// is negative.
+    pub fn set_seed_limits(&self, limits: SeedLimits) -> Result<(), SessionError> {
+        limits.validate().map_err(SessionError::InvalidSettings)?;
+        let shared = &self.inner.shared;
+        *shared
+            .seed_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limits;
+        Ok(())
+    }
+
+    /// The seeding limits: [`Settings::seed_ratio_limit`] and
+    /// [`Settings::seed_time_limit`], or the last
+    /// [`set_seed_limits`](Self::set_seed_limits).
+    pub fn seed_limits(&self) -> SeedLimits {
+        self.inner.shared.seed_limits()
     }
 
     /// The session-wide rate limit: [`Settings::rate_limit`], or the last

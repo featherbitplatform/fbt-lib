@@ -1048,13 +1048,10 @@ impl Actor {
         }
     }
 
-    /// An auto-managed seed past [`Settings::seed_ratio_limit`] or
-    /// [`Settings::seed_time_limit`] pauses, leaves the queue's control
-    /// (so resuming it seeds on) and emits `SeedLimitReached`. Ratio:
-    /// uploaded over the larger of downloaded and wanted bytes.
-    ///
-    /// [`Settings::seed_ratio_limit`]: crate::Settings::seed_ratio_limit
-    /// [`Settings::seed_time_limit`]: crate::Settings::seed_time_limit
+    /// An auto-managed seed past the [`SeedLimits`](crate::SeedLimits)
+    /// limits pauses, leaves the queue's control (so resuming it seeds on)
+    /// and emits `SeedLimitReached`. Ratio: uploaded over the larger of
+    /// downloaded and wanted bytes.
     fn check_seed_limits(&mut self) {
         // During a storage move the pause could not flush: the check
         // waits for the tick after the move, when the verdict is the same.
@@ -1065,17 +1062,15 @@ impl Actor {
         {
             return;
         }
-        let s = &self.shared.settings;
+        let limits = self.shared.seed_limits();
         let base = self
             .counters
             .downloaded
             .max(self.loaded.as_ref().map_or(0, |l| l.total_wanted));
-        let ratio_hit = s
-            .seed_ratio_limit
+        let ratio_hit = limits
+            .ratio
             .is_some_and(|limit| base > 0 && self.counters.uploaded as f64 / base as f64 >= limit);
-        let time_hit = s
-            .seed_time_limit
-            .is_some_and(|limit| self.seeding_time >= limit);
+        let time_hit = limits.time.is_some_and(|limit| self.seeding_time >= limit);
         if !(ratio_hit || time_hit) {
             return;
         }

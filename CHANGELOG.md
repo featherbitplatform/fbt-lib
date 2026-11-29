@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `fbt-session`: the seeding limits change at runtime, without a restart. `SeedLimits` (also re-exported by `fbt`) holds `ratio` (the share ratio that pauses an auto-managed seed, finite and not negative) and `time` (the total seeding time that stops it likewise); `Settings::seed_limits` and `Settings::set_seed_limits` convert to and from the flat `seed_ratio_limit` and `seed_time_limit` fields, and `Session::seed_limits` reads the value in effect while `Session::set_seed_limits` replaces it on a running session — the new limits apply from the next status tick of each torrent, and a torrent an earlier limit already stopped stays stopped. ([#51](https://github.com/featherbitplatform/fbt-lib/pull/51))
+
 ### Security
 
 - `curve25519-dalek` 5.1.0 (through `ed25519-dalek`, for the DHT's signed items), which fixes RUSTSEC-2026-0620. ([#50](https://github.com/featherbitplatform/fbt-lib/pull/50))

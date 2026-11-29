@@ -11,7 +11,10 @@ use fbt::{
     RemoveMode, Session, SessionError, Settings, Storage, TorrentHandle, TorrentSource,
     TorrentState, TorrentStatus, TrackerConfig, TrackerError, Transport, display_safe,
 };
-use fbt::{BlockReason, FileStatus, IpFilter, MoveMode, PeerStatus, QueueSettings, TrackerStatus};
+use fbt::{
+    BlockReason, FileStatus, IpFilter, MoveMode, PeerStatus, QueueSettings, SeedLimits,
+    TrackerStatus,
+};
 use fbt::{
     CacheStats, ChokingAlgorithm, ExternalIpSource, FileReader, MapMethod, MapProtocol, MixedMode,
     NetworkSettings, PeerClassLimits, ProxyConfig, ProxyKind, RateLimit, ReadAhead,
@@ -94,6 +97,7 @@ fn names(
     _: Option<BlockReason>,
     _: Option<MoveMode>,
     _: Option<QueueSettings>,
+    _: Option<SeedLimits>,
     _: Option<NetworkSettings>,
 ) {
 }
@@ -329,6 +333,14 @@ async fn queue_methods(s: &Session, h: &TorrentHandle, e: &Event) {
     settings.queue = QueueSettings::default();
     settings.seed_ratio_limit = Some(2.0);
     settings.seed_time_limit = Some(std::time::Duration::from_secs(3600));
+    let limits = SeedLimits::new(Some(1.5), Some(std::time::Duration::from_secs(60)));
+    let _: (Option<f64>, Option<std::time::Duration>) = (limits.ratio, limits.time);
+    let _: bool = limits == SeedLimits::new(Some(1.5), Some(std::time::Duration::from_secs(60)));
+    let mut conv = Settings::default();
+    conv.set_seed_limits(limits);
+    assert_eq!(conv.seed_limits(), limits);
+    let _: SeedLimits = s.seed_limits();
+    let _: Result<(), SessionError> = s.set_seed_limits(limits);
     let _: Result<(), SessionError> = h.set_auto_managed(true).await;
     let _: Result<(), SessionError> = h.set_queue_position(usize::MAX).await;
     let st = h.status();
