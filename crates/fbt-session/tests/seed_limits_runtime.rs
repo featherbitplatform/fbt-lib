@@ -122,14 +122,18 @@ async fn an_invalid_runtime_seed_limit_is_refused() {
             matches!(err, fbt_session::SessionError::InvalidSettings(_)),
             "{err:?}"
         );
-        // The same string `Settings::validate` gives for the same ratio.
+        // The same message, through the public API: a session built from
+        // settings with the same ratio fails to start.
         let mut settings = test_settings();
         settings.set_seed_limits(limits);
-        let msg = settings.validate().unwrap_err();
+        let err2 = Session::new(settings).await.unwrap_err();
         let fbt_session::SessionError::InvalidSettings(ref text) = err else {
             panic!("not InvalidSettings: {err:?}")
         };
-        assert_eq!(text, &msg, "setter and validate disagree on {bad:?}");
+        let fbt_session::SessionError::InvalidSettings(ref msg) = err2 else {
+            panic!("expected InvalidSettings, got {err2:?}")
+        };
+        assert_eq!(text, msg, "setter and Session::new disagree on {bad:?}");
         assert_eq!(s.seed_limits(), old, "old value changed on {bad:?}");
     }
     s.shutdown().await;
