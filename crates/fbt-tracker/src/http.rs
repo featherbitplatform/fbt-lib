@@ -20,7 +20,9 @@ use fbt_net::proxy::{ProxyConfig, ProxyError, ProxyKind};
 
 #[cfg(test)]
 use crate::connector::StubResolver;
-use crate::connector::{Bind, Closed, ProxyConnector, Refused, Resolution, without_brackets};
+use crate::connector::{
+    Bind, Closed, ProxyConnector, Refused, Resolution, UntilClosed, without_brackets,
+};
 use crate::tls::{self, Connector};
 use crate::types::{MAX_TRACKER_ID_BYTES, MIN_INTERVAL, bounded_text};
 use crate::urlencode::url_encode_bytes;
@@ -119,7 +121,7 @@ impl Default for RedirectPolicy {
 }
 
 /// An HTTP client with its pooled connections.
-type HttpPool = Client<Connector, Empty<Bytes>>;
+type HttpPool = Client<UntilClosed<Connector>, Empty<Bytes>>;
 
 pub(crate) struct HttpClient {
     /// For announces: through the proxy with `proxy_trackers`.
@@ -207,7 +209,9 @@ impl HttpClient {
                 closed.clone(),
             )
             .with_bind(bind.clone());
-            Ok(Client::builder(TokioExecutor::new()).build(tls::build_connector(c)?))
+            // The whole connect, TLS handshake included, ends when the client is closed.
+            let connector = UntilClosed::new(tls::build_connector(c)?, closed.clone());
+            Ok(Client::builder(TokioExecutor::new()).build(connector))
         };
         let seeds_proxied = active.is_some_and(|p| p.proxy_peers);
         Ok(HttpClient {

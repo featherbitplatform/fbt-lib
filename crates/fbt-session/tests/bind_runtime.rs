@@ -682,3 +682,92 @@ async fn a_change_stops_a_health_probe_in_flight() {
     );
     s.shutdown().await;
 }
+
+/// A change that sets `bind` does not return while a connection of the old
+/// addresses is still open, even one whose task is stuck writing to a remote
+/// that never reads (it cannot see its close command). The remote requests
+/// far more than the socket buffers hold and stops reading; the seeder is
+/// then bound to nothing. When `set_network_settings` returns, no peer task
+/// holds a connection any more, the remote reads the connection's end within
+/// 2 s, and nothing is dialled to it afterwards.
+///
+/// What is waited on: the remote's unchoke (deadline 30 s), then 2 s for the
+/// seeder's writes to fill the buffers; the change itself waits up to 2 s
+/// for the stuck task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setting_bind_waits_for_the_old_connections_to_close() {
+    use fbt_core::BlockRef;
+    use fbt_wire::Message;
+    use futures_util::StreamExt;
+    let cap = audit::capture();
+    // 40 MiB, all of it requested at once: far beyond what loopback socket
+    // buffers hold, so the seeder's write blocks.
+    let piece_len = 1 << 20;
+    let (m, payload) = make_torrent(&[("big", 40 << 20)], piece_len);
+    let mut st = dial_tcp(settings());
+    st.enable_incoming_utp = false;
+    st.max_incoming_requests = 4096;
+    let (seed, _) = seeder(st, &m, &payload).await;
+    let mut remote = ScriptedPeer::connect_fast(seed.local_addr(), m.info_hashes.wire_hash()).await;
+    let remote_addr = remote.framed.get_ref().local_addr().unwrap();
+    remote.send(Message::HaveNone).await;
+    remote.send(Message::Interested).await;
+    remote
+        .next_matching(|m| *m == Message::Unchoke)
+        .await
+        .expect("never unchoked");
+    for piece in 0..40u32 {
+        for offset in (0..piece_len).step_by(16_384) {
+            remote
+                .send(Message::Request(BlockRef {
+                    piece,
+                    offset,
+                    len: 16_384,
+                }))
+                .await;
+        }
+    }
+    // The remote reads nothing from here on; let the seeder fill the buffers.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        seed.open_peer_tasks() > 0,
+        "the remote's connection is gone"
+    );
+
+    let mut net = seed.network_settings();
+    net.bind = Some(Vec::new());
+    net.listen_addrs = Vec::new();
+    let _ = cap.take();
+    tokio::time::timeout(SOON, seed.set_network_settings(net))
+        .await
+        .expect("the change did not return")
+        .unwrap();
+    assert_eq!(
+        seed.open_peer_tasks(),
+        0,
+        "a connection of the old addresses was still open when the change returned"
+    );
+    // Draining shows the end of the stream (the data the seeder had already
+    // handed to the system comes first).
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match remote.framed.next().await {
+                None | Some(Err(_)) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the remote never saw the connection end");
+    let to_remote: Vec<Outbound> = socket_ops(&cap.take())
+        .into_iter()
+        .filter(
+            |o| matches!(o, Outbound::TcpConnect(a) | Outbound::UdpSend(a) if *a == remote_addr),
+        )
+        .collect();
+    assert!(
+        to_remote.is_empty(),
+        "the remote was dialled after the change: {to_remote:?}"
+    );
+    seed.shutdown().await;
+}

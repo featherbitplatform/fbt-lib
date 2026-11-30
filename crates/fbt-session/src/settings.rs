@@ -235,9 +235,8 @@ impl SeedLimits {
 /// (zero intervals and timeouts that drive timers, queues of zero or beyond
 /// [`MAX_EVENT_QUEUE`] / [`MAX_INCOMING_REQUESTS`], a metadata cap outside
 /// 16 KiB..=[`MAX_METADATA_SIZE`], a DHT bootstrap entry that is not
-/// `host:port`, an empty (without `bind`) or duplicated `listen_addrs`, a `listen_addrs`
-/// entry outside `bind`, every transport
-/// switched off, `disk_threads` or `max_active_checks` outside 1..=64, a zero
+/// `host:port`, an empty (without `bind`) or duplicated `listen_addrs`, a
+/// `listen_addrs` entry outside `bind`, every transport switched off, `disk_threads` or `max_active_checks` outside 1..=64, a zero
 /// `max_peers_per_ip`, a zero `read_ahead.time` or `read_ahead.bitrate`, a
 /// zero `queue.interval`, a negative or non-finite `seed_ratio_limit`) with
 /// [`SessionError::InvalidSettings`](crate::SessionError::InvalidSettings).
@@ -282,18 +281,19 @@ pub struct Settings {
     ///   the IPv4 wildcard for `::ffff:0.0.0.0`) and a link-local IPv6 address
     ///   (`fe80::/10`, which needs a scope id an `IpAddr` cannot carry), and
     ///   multicast and broadcast addresses. uTP, the DHT and UDP trackers
-    ///   send from the listen sockets, so they leave from those addresses too; a UDP
-    ///   tracker of a family without a listen socket is sent from a socket
-    ///   bound to that family's address in `addrs` (none without one), and a
+    ///   send from the listen sockets, so they leave from those addresses
+    ///   too; a UDP tracker of a family without a listen socket is sent from
+    ///   a socket bound to that family's address in `addrs` (none without
+    ///   one), and a
     ///   SOCKS5 relay's UDP socket is bound to its family's address (the
     ///   network change fails without one). `listen_addrs` may be empty: the
     ///   session then dials out but does not listen.
     /// - LSD, UPnP and NAT-PMP are off ([`NetworkSettings::effective`]):
     ///   they talk to the local network from the default interface.
     /// - `Some(vec![])` dials nothing and listens on nothing.
-    /// - A destination given as an IPv4-mapped IPv6 address (`[::ffff:a.b.c.d]`)
-    ///   counts as IPv6: it is dialled from the IPv6 address of `addrs`, and
-    ///   not at all without one.
+    /// - A destination given as an IPv4-mapped IPv6 address
+    ///   (`[::ffff:a.b.c.d]`) counts as IPv6: it is dialled from the IPv6
+    ///   address of `addrs`, and not at all without one.
     ///
     /// Not covered: host names are looked up with the system resolver, which
     /// is not bound to these addresses (resolve through a proxy with
@@ -309,6 +309,18 @@ pub struct Settings {
     /// exception to "a failed change changes nothing"): the session stays
     /// without network and retries the bound value, and never goes back to
     /// an unbound one on its own.
+    ///
+    /// The guarantee, exactly: once a call that sets `bind` has returned,
+    /// the session opens no connection and sends no payload from any other
+    /// address. Closing packets of sockets that were already being closed
+    /// may still follow (the operating system sends them, idle pooled HTTP
+    /// connections among them). Before it returns, a change from unbound to
+    /// bound shuts the old stack down, which removes its UPnP and NAT-PMP
+    /// port mappings and sends its LSD goodbye from the default interface,
+    /// bounded at 2 s; a session that was already bound never runs these.
+    /// The connections of the old addresses are closed and awaited before
+    /// the call returns (2 s at most, after which those still open are
+    /// dropped).
     pub bind: Option<Vec<IpAddr>>,
     /// Connected peers per torrent. Changed at runtime with
     /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
@@ -1128,8 +1140,8 @@ pub struct NetworkSettings {
     /// not an interface binding (routing stays the system's). With `Some`,
     /// every `listen_addrs` entry must use one of them (a wildcard is
     /// refused; unspecified, IPv4-mapped, link-local IPv6, multicast and
-    /// broadcast addresses are refused in both lists) and `listen_addrs` may be empty;
-    /// `Some(vec![])` dials and listens on nothing. An IPv4-mapped IPv6
+    /// broadcast addresses are refused in both lists) and `listen_addrs` may
+    /// be empty; `Some(vec![])` dials and listens on nothing. An IPv4-mapped IPv6
     /// destination counts as IPv6 and is not dialled without an IPv6 address
     /// here. Host names are still looked up with the system resolver, which
     /// is not bound. A change closes every existing connection with
@@ -1141,6 +1153,15 @@ pub struct NetworkSettings {
     /// fails while the new stack is built is the one failed change that is
     /// stored: see
     /// [`Session::set_network_settings`](crate::Session::set_network_settings).
+    ///
+    /// Once a call that sets `bind` has returned, the session opens no
+    /// connection and sends no payload from any other address; closing
+    /// packets of sockets that were already being closed may still follow
+    /// (the operating system sends them). Before it returns, a change from
+    /// unbound to bound closes and awaits the old connections (2 s at most)
+    /// and shuts the old stack down, which removes its UPnP and NAT-PMP port
+    /// mappings and sends its LSD goodbye from the default interface, bounded
+    /// at 2 s; a session that was already bound never runs these.
     pub bind: Option<Vec<IpAddr>>,
 }
 

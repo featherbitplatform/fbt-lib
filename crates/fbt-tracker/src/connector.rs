@@ -104,6 +104,51 @@ impl Closed {
     }
 }
 
+/// The outermost connector of a client: `inner` (TLS over [`ProxyConnector`], or the
+/// [`ProxyConnector`] alone) with its whole connect, the TCP or proxy dial and the TLS handshake
+/// alike, dropped when `closed` is set. hyper-util's legacy client finishes a losing connect in a
+/// background task, so a connect whose TCP dial completed just before the stack was replaced
+/// would otherwise run its TLS handshake on the old socket for as long as the server takes;
+/// dropped here, the socket closes at once in whatever phase the connect is.
+#[derive(Clone, Debug)]
+pub(crate) struct UntilClosed<C> {
+    inner: C,
+    closed: Closed,
+}
+
+impl<C> UntilClosed<C> {
+    pub(crate) fn new(inner: C, closed: Closed) -> UntilClosed<C> {
+        UntilClosed { inner, closed }
+    }
+}
+
+impl<C> tower_service::Service<Uri> for UntilClosed<C>
+where
+    C: tower_service::Service<Uri>,
+    C::Future: Send + 'static,
+    C::Response: Send + 'static,
+    C::Error: Into<BoxError>,
+{
+    type Response = C::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<C::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connect = self.inner.call(uri);
+        let closed = self.closed.clone();
+        Box::pin(async move {
+            match closed.or_closed(connect).await {
+                Some(r) => r.map_err(Into::into),
+                None => Err(closed.refuse()),
+            }
+        })
+    }
+}
+
 /// A host refused because it answers with an address inside the local network. It names no
 /// address on purpose: what surfaces is [`TrackerError::InternalRedirect`](crate::TrackerError::InternalRedirect),
 /// which reports the refusal without publishing where the user's own network was reached.

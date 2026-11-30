@@ -25,6 +25,7 @@ use crate::event::{Event, EventMask, EventStream, ExternalIpSource, ProxyState};
 use crate::listener::ListenerState;
 use crate::net::{ExternalIp, ListenError, Prebound, prebind, spawn_lsd_task, spawn_nat_task};
 use crate::netstack::NetStack;
+use crate::peer::conn::PeerLife;
 use crate::proxy_health::{ProxyHealth, build_failed_state, classify, spawn as spawn_proxy_health};
 use crate::queue::{QueueEntry, QueueSettings, is_slow, plan, running_since};
 use crate::resume::{ResumeError, ResumeState, SessionState, decode_resume};
@@ -246,6 +247,10 @@ pub(crate) struct Shared {
     pub connection: Mutex<ConnectionSettings>,
     /// The disk settings ([`Session::set_disk_settings`]).
     pub disk_settings: Mutex<DiskSettings>,
+    /// The peer tasks' shared lifetime handles: the count of tasks whose
+    /// connection (or dial) is still open, and the signal that drops the
+    /// ones of older stacks at once (see [`PeerLife`]).
+    pub peer_life: PeerLife,
 }
 
 /// BEP 55 holepunch messages handled, over every torrent of the session.
@@ -286,6 +291,31 @@ impl Shared {
     /// generation.
     pub(crate) fn net_changed(&self) -> watch::Receiver<u64> {
         self.net_gen.subscribe()
+    }
+
+    /// Waits, at most `budget` in all, until no peer task holds a connection
+    /// of a stack older than `generation`. Called by a change of the bind
+    /// addresses after it closed every connection: half the wait for the
+    /// tasks to end on their own (a task blocked writing to a remote that
+    /// never reads does not see its close command), then those still open
+    /// are dropped at once ([`PeerLife::kill_below`]) and the rest of the
+    /// budget waits for them. Returns either way.
+    pub(crate) async fn wait_peer_tasks_closed(
+        &self,
+        generation: u64,
+        budget: std::time::Duration,
+    ) {
+        let mut open = self.peer_life.open.subscribe();
+        let polite = budget / 4 * 3;
+        if tokio::time::timeout(polite, open.wait_for(|n| *n == 0))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        self.peer_life.kill_below(generation);
+        let _ =
+            tokio::time::timeout(budget.saturating_sub(polite), open.wait_for(|n| *n == 0)).await;
     }
 
     /// Installs `stack` as the current one and announces its generation.
@@ -408,6 +438,7 @@ impl Shared {
             seed_limits: Mutex::new(seed_limits),
             connection: Mutex::new(connection),
             disk_settings: Mutex::new(disk_settings),
+            peer_life: PeerLife::new(),
         })
     }
 }
@@ -929,10 +960,6 @@ impl SessionInner {
         if !force && current == net && !self.shared.net().closed {
             return Ok(false);
         }
-        // A change begins: a health probe in flight belongs to the value
-        // stored until now, and stops here (dropping its socket) rather than
-        // keep dialling, maybe unbound, while the new value applies (N1).
-        self.probe_cancel.send_modify(|g| *g = g.wrapping_add(1));
         // With the proxy changed, every connection must be redialled through
         // the new one; likewise with the bind addresses changed, since a
         // connected socket stays on the address it was bound to. Without
@@ -1004,6 +1031,16 @@ impl SessionInner {
         if self.shared.is_shutdown() {
             return Err(SessionError::Shutdown);
         }
+        // The change is going ahead (validated, its addresses pre-bound): a
+        // health probe of the value stored until now stops here, dropping
+        // its socket (and any relay it took) rather than keep dialling, maybe
+        // unbound, while the new value applies (N1). A refused change never
+        // gets here, so it does not delay the probe of an unchanged value.
+        // The health path's own rebuild does not bump: it is the probe, and
+        // it holds the change lock, so no other change can be waiting on it.
+        if !require_same {
+            self.probe_cancel.send_modify(|g| *g = g.wrapping_add(1));
+        }
         // 1. A closed stack first: nothing more uses the old one.
         self.shared
             .set_net(Arc::new(NetStack::closed(closed_generation)));
@@ -1023,6 +1060,16 @@ impl SessionInner {
         // generations are closed at once (handshaking and dialling ones
         // included, through the generation they recorded).
         self.close_generation(generation, close_tcp).await;
+        // A change of the bind addresses does not return while a peer of
+        // the old addresses can still send: the closed tasks are awaited (a
+        // task blocked on a write the remote never reads does not see its
+        // close command, so those left are dropped at once), 2 s at most in
+        // all. Other changes keep today's behaviour.
+        if !require_same && current.bind != net.bind {
+            self.shared
+                .wait_peer_tasks_closed(generation, std::time::Duration::from_secs(2))
+                .await;
+        }
         // 4. Build the new stack and install it (unless the session is
         // shutting down: then nothing must stay open). The proxy is
         // classified here when the caller did not bring an association: a
@@ -1208,6 +1255,7 @@ impl Session {
             seed_limits,
             connection,
             disk_settings,
+            peer_life: PeerLife::new(),
         });
         let inner = Arc::new(SessionInner {
             shared: Arc::clone(&shared),
@@ -1344,11 +1392,33 @@ impl Session {
     /// back to unbound traffic by itself. A failure before the closed stack
     /// is installed (validation, a new listen address that cannot be bound)
     /// still changes nothing.
+    ///
+    /// What a call that sets or changes `bind` guarantees once it returns:
+    /// the session opens no connection and sends no payload from any other
+    /// address. Before returning it closes every connection and awaits the
+    /// end of their tasks (2 s at most in all; those still open then, such
+    /// as one blocked writing to a remote that never reads, are dropped), and
+    /// stops the old stack's tracker and web seed requests and any proxy
+    /// probe in flight. Closing packets of sockets that were already being
+    /// closed may still follow (the operating system sends them, idle pooled
+    /// HTTP connections among them). A change from unbound to bound shuts the
+    /// old stack down first, which removes its UPnP and NAT-PMP port mappings
+    /// and sends its LSD goodbye from the default interface, bounded at 2 s;
+    /// a session that was already bound never runs these.
     pub async fn set_network_settings(&self, net: NetworkSettings) -> Result<(), SessionError> {
         if self.inner.shared.is_shutdown() {
             return Err(SessionError::Shutdown);
         }
         self.inner.rebuild(net).await
+    }
+
+    /// Peer tasks whose connection (or dial) is still open, across every
+    /// torrent. Internal (tests observe that a change of the bind addresses
+    /// has ended the old connections when it returns); not part of the
+    /// stable API.
+    #[doc(hidden)]
+    pub fn open_peer_tasks(&self) -> usize {
+        *self.inner.shared.peer_life.open.borrow()
     }
 
     /// The generation of the network stack installed now: it increments by

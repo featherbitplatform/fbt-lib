@@ -123,6 +123,7 @@ impl Actor {
             net_changed: self.shared.net_changed(),
             proxy: stack.net.proxy.clone(),
             bind: stack.net.bind.clone(),
+            life: self.shared.peer_life.clone(),
             health: Arc::clone(&self.shared.proxy_health),
         }
     }

@@ -595,10 +595,8 @@ async fn probe_once(inner: &Arc<SessionInner>) {
     // A change that begins while the proxy is dialled stops the dial: the
     // future is dropped with its socket, and the health task starts again
     // from the value the change stores.
-    let (state, relay) = tokio::select! {
-        biased;
-        _ = cancel.changed() => return,
-        r = classify(&settings) => r,
+    let Some((state, relay)) = until_cancelled(&mut cancel, classify(&settings)).await else {
+        return;
     };
     // The stack installed now is the closed placeholder: a change that could
     // not build its own left it behind, and no state but a rebuilt stack
@@ -612,25 +610,53 @@ async fn probe_once(inner: &Arc<SessionInner>) {
         // The proxy relays UDP and the live stack still has its relay: leave
         // the stack alone (a rebuild would churn uTP, the DHT and the
         // announces) and only make sure the state is `Reachable`.
-        Some(_) if inner.relay_is_live() => inner.set_if_current(&net, ProxyState::Reachable).await,
-        relay => match inner.rebuild_for_health(net.clone(), relay).await {
-            // The rebuild records `Reachable` (or the classification's state,
-            // for a proxy that relays nothing) itself, *before* it wires the
-            // new stack's relay watcher: a relay that is lost at once moves
-            // the state back to `Unreachable` and is retried, and nothing here
-            // can write `Reachable` over it (P1). `Ok(false)` is a settings
-            // change that landed since the probe: it owns the stack and the
-            // state.
-            Ok(_) => {}
-            Err(SessionError::Shutdown) => {}
-            Err(e) => {
-                warn!(error = %e, "cannot rebuild the network stack for the probed settings");
-                // The same state `apply_change` recorded: the stack could not
-                // be built again, so the session keeps retrying.
-                let state = build_failed_state(&e);
-                inner.set_if_current(&net, state).await;
+        // The new relay is not needed: dropped before waiting on the change
+        // lock, so it is not held open across a user's change.
+        Some(spare) if inner.relay_is_live() => {
+            drop(spare);
+            inner.set_if_current(&net, ProxyState::Reachable).await;
+        }
+        // The rebuild owns the relay while it waits for the change lock: a
+        // user's change that begins meanwhile drops it there, closing the
+        // association (possibly unbound) before that change returns,
+        // instead of holding it through the whole change (F2).
+        relay => {
+            match until_cancelled(&mut cancel, inner.rebuild_for_health(net.clone(), relay)).await {
+                None => {}
+                Some(rebuilt) => match rebuilt {
+                    // The rebuild records `Reachable` (or the classification's state,
+                    // for a proxy that relays nothing) itself, *before* it wires the
+                    // new stack's relay watcher: a relay that is lost at once moves
+                    // the state back to `Unreachable` and is retried, and nothing here
+                    // can write `Reachable` over it (P1). `Ok(false)` is a settings
+                    // change that landed since the probe: it owns the stack and the
+                    // state.
+                    Ok(_) => {}
+                    Err(SessionError::Shutdown) => {}
+                    Err(e) => {
+                        warn!(error = %e, "cannot rebuild the network stack for the probed settings");
+                        // The same state `apply_change` recorded: the stack could not
+                        // be built again, so the session keeps retrying.
+                        let state = build_failed_state(&e);
+                        inner.set_if_current(&net, state).await;
+                    }
+                },
             }
-        },
+        }
+    }
+}
+
+/// `fut` unless the network change signal `cancel` moves first: `None` then,
+/// with `fut` dropped at once (and whatever socket it held closed). Checked
+/// before every poll of `fut`.
+async fn until_cancelled<F: std::future::Future>(
+    cancel: &mut watch::Receiver<u64>,
+    fut: F,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => None,
+        r = fut => Some(r),
     }
 }
 
@@ -640,6 +666,52 @@ mod tests {
     use std::io;
     use std::time::Duration;
     use tokio::sync::broadcast;
+
+    /// The ordering F2 needs: a probe's rebuild waiting on the change lock
+    /// (held here by the test, as a user's change holds it) is dropped as
+    /// soon as the change signal moves, with what it owns (a relay, here a
+    /// drop flag), while the lock is still held, so the change has not
+    /// returned yet. The race itself (a change taking the lock between the
+    /// end of `classify` and the rebuild) cannot be forced from outside the
+    /// session, so the ordering is pinned here.
+    #[tokio::test]
+    async fn a_change_drops_a_rebuild_waiting_on_the_change_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let held = Arc::clone(&lock).lock_owned().await;
+        let (bump, mut cancel) = watch::channel(0u64);
+        cancel.borrow_and_update();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let relay = Flag(Arc::clone(&dropped));
+        let waiting = Arc::clone(&lock);
+        let task = tokio::spawn(async move {
+            until_cancelled(&mut cancel, async move {
+                let _relay = relay;
+                let _guard = waiting.lock().await;
+            })
+            .await
+            .is_none()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!dropped.load(Ordering::SeqCst), "dropped before the change");
+        bump.send_modify(|g| *g += 1);
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the rebuild kept waiting on the lock through the change")
+            .unwrap();
+        assert!(cancelled, "the rebuild ran");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the relay outlived the change signal"
+        );
+        drop(held);
+    }
 
     fn events() -> broadcast::Sender<Event> {
         broadcast::channel(16).0
