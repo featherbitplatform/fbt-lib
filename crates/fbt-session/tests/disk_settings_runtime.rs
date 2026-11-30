@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fbt_metainfo::Metainfo;
+#[cfg(unix)]
+use fbt_session::Priority;
 use fbt_session::storage::{MemStorage, Storage};
 use fbt_session::{
-    AddTorrent, AllocationMode, DiskSettings, Event, EventMask, EventStream, Priority, Session,
-    Settings, TorrentHandle, TorrentState,
+    AddTorrent, AllocationMode, DiskSettings, Event, EventMask, EventStream, Session, Settings,
+    TorrentHandle, TorrentState,
 };
 use support::*;
 
