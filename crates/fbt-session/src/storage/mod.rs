@@ -116,6 +116,16 @@ pub trait Storage: Send + Sync + std::fmt::Debug + 'static {
         let _ = wanted;
         Ok(())
     }
+    /// Gives every wanted file its full length on disk: reserved up front
+    /// (a `Full` allocation, see [`AllocationMode`](crate::AllocationMode)),
+    /// so a full disk fails here with the OS message rather than mid-
+    /// download. Blocking; the session calls it on the check thread, right
+    /// after [`set_file_priorities`](Self::set_file_priorities). The default
+    /// does nothing.
+    fn allocate(&self, wanted: &[bool]) -> io::Result<()> {
+        let _ = wanted;
+        Ok(())
+    }
     /// Moves the torrent's data below `save_path`, per `mode`. The session
     /// calls it on the disk pool with no read or write of this storage
     /// running, every verified piece written first. A failure must leave

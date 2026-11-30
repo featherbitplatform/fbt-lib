@@ -372,6 +372,15 @@
 //! `Settings::set_connection` convert to and from the flat
 //! [`Settings::max_peers_global`], [`Settings::max_peers_per_torrent`],
 //! [`Settings::encryption`] and [`Settings::pex_enabled`] fields.
+//! Disk settings change at runtime with [`Session::set_disk_settings`]
+//! ([`DiskSettings`]): a smaller cache size writes every dirty piece before
+//! the setter returns, the allocation mode (`Sparse` or `Full`) applies to
+//! torrents added after the change, and `recheck_on_completion` asks a
+//! finished download to re-check its data before it becomes a seed (the
+//! check closes the torrent's peers, as a recheck does). `Settings::disk`
+//! and `Settings::set_disk` convert to and from the flat
+//! [`Settings::cache_size`], [`Settings::allocation`] and
+//! [`Settings::recheck_on_completion`] fields.
 //!
 //! # Moving, renaming and skipped files
 //!
@@ -500,10 +509,10 @@ pub use fbt_metainfo::{
 };
 pub use fbt_session::storage::{FileStamp, FsStorage, MemStorage, Storage};
 pub use fbt_session::{
-    AddTorrent, BlockReason, CacheStats, ChokingAlgorithm, ConnectionSettings,
+    AddTorrent, AllocationMode, BlockReason, CacheStats, ChokingAlgorithm, ConnectionSettings,
     DEFAULT_DHT_BOOTSTRAP, DhtError, DhtSamples, DhtScrape, DhtStats, DisconnectReason,
-    EncryptionPolicy, Event, EventMask, EventStream, ExternalIpSource, FileReader, FileStatus,
-    IpFilter, ListenError, MAX_IP_FILTER_RANGES, MAX_METADATA_SIZE, MAX_RESUME_BYTES,
+    DiskSettings, EncryptionPolicy, Event, EventMask, EventStream, ExternalIpSource, FileReader,
+    FileStatus, IpFilter, ListenError, MAX_IP_FILTER_RANGES, MAX_METADATA_SIZE, MAX_RESUME_BYTES,
     MAX_RESUME_ITEMS, MAX_RESUME_PEERS, MAX_SESSION_TORRENTS, MapMethod, MapProtocol, MixedMode,
     MoveMode, MutableItem, NetworkSettings, NodeId, NodeInfo, PeerClassLimits, PeerSource,
     PeerStatus, Priority, ProxyConfig, ProxyError, ProxyKind, ProxyState, QueueSettings, RateLimit,

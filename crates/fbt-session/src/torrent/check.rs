@@ -15,6 +15,7 @@ use super::layers;
 use super::peer::Peer;
 use crate::picker::{PeerKey, PiecePicker};
 use crate::resume::stamps_match;
+use crate::settings::AllocationMode;
 use crate::storage::check_pieces;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::debug;
@@ -188,6 +189,7 @@ impl Actor {
         let storage = Arc::clone(storage);
         let meta = Arc::clone(&l.meta);
         let wanted = Arc::clone(&l.wanted);
+        let allocation = self.allocation;
         let layout = l.layout;
         let done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -201,6 +203,17 @@ impl Actor {
             // The storage learns which files are skipped before it is read
             // (the part file).
             if let Err(e) = wanted.apply(&*storage) {
+                return Job::Checked {
+                    generation,
+                    result: Err(e),
+                };
+            }
+            // A `Full` torrent reserves every wanted file before any piece
+            // is read: a full disk fails here with the OS message, as a
+            // failed write does.
+            if allocation == AllocationMode::Full
+                && let Err(e) = wanted.allocate(&*storage)
+            {
                 return Job::Checked {
                     generation,
                     result: Err(e),
@@ -262,11 +275,15 @@ impl Actor {
                 add_availability(&mut picker, &self.peers, self.generation);
                 // Finishing during this session is what `TorrentFinished`
                 // reports; a finish under way before the check (its final
-                // flush not back yet) completes after it.
+                // flush not back yet) completes after it. A completion
+                // check is one such finish; it re-arms the finish below.
+                let was_after_check = std::mem::take(&mut self.finish_after_check);
                 let finishing = std::mem::take(&mut self.finish_pending)
-                    | std::mem::take(&mut self.finish_flush);
+                    | std::mem::take(&mut self.finish_flush)
+                    | was_after_check;
                 self.finished_emitted = picker.is_finished();
                 self.finish_pending = finishing && picker.is_finished();
+                self.completion_checked = picker.is_finished() && was_after_check;
                 l.picker = Some(picker);
                 // Web seeds not retired are `HaveAll` peers of it.
                 self.count_web_seeds();

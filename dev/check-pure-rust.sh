@@ -8,8 +8,9 @@ cd "$(dirname "$0")/.."
 for pkg in fbt fbt-api; do
     tree=$(cargo tree -e normal,build -p "$pkg" --no-default-features --features pure-rust \
         --target all --prefix none)
-    # windows-sys only declares bindings to system DLLs; it compiles no C.
-    if echo "$tree" | grep -v '^windows-sys ' \
+    # windows-sys only declares bindings to system DLLs; linux-raw-sys only
+    # binds to kernel constants; neither compiles C.
+    if echo "$tree" | grep -v -e '^windows-sys ' -e '^linux-raw-sys ' \
         | grep -E '^(ring|cc|cmake|aws-lc[a-z-]*|openssl-sys|[a-z0-9_-]+-sys) '; then
         echo "error: $pkg pure-rust dependency tree contains a C-building crate" >&2
         exit 1

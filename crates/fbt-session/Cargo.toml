@@ -39,6 +39,10 @@ tracing.workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# `fallocate` for the `Full` allocation mode.
+rustix.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 # BEP 44 tests derive the public key of a fixed seed.

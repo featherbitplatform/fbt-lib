@@ -700,6 +700,7 @@ dependencies = [
  "futures-util",
  "proptest",
  "rand",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

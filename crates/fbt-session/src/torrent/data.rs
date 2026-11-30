@@ -552,6 +552,19 @@ impl Actor {
             self.refresh_state();
             return;
         }
+        // The torrent is complete on disk, but the switch asks for the
+        // data to be checked again first: the finish waits for the check
+        // (`on_checked` re-arms the finish). No event or state change is
+        // emitted yet.
+        if finished
+            && !self.completion_checked
+            && !self.stopped()
+            && self.shared.disk_settings().recheck_on_completion
+        {
+            self.finish_after_check = true;
+            self.recheck();
+            return;
+        }
         // Seeding now (unless paused).
         self.refresh_state();
         if !finished {
@@ -561,6 +574,8 @@ impl Actor {
             .get_or_insert_with(super::actor::unix_now);
         // Whoever reacts to the event reads the final counters and state.
         self.publish();
+        // The next completion starts with the check under way.
+        self.completion_checked = false;
         self.emit(Event::TorrentFinished { torrent: self.ih });
         // After `refresh_state`, so the announce reads `left` = 0.
         self.signal(|s| !std::mem::replace(&mut s.completed, true));

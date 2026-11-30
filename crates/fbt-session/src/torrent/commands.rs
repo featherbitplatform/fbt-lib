@@ -175,6 +175,10 @@ impl Actor {
                 self.on_connection_settings_changed(keep);
                 let _ = tx.send(());
             }
+            Cmd::DiskSettingsChanged { tx } => {
+                self.flush_and_wait().await;
+                let _ = tx.send(());
+            }
             Cmd::NetworkReady(generation) => {
                 self.on_network_ready(generation);
             }

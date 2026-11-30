@@ -113,8 +113,8 @@ pub use resume::{
 };
 pub use session::{AddTorrent, Priority, RemoveMode, Session, TorrentSource};
 pub use settings::{
-    ConnectionSettings, DEFAULT_DHT_BOOTSTRAP, EncryptionPolicy, MAX_DISK_THREADS,
-    MAX_METADATA_SIZE, NetworkSettings, SeedLimits, Settings,
+    AllocationMode, ConnectionSettings, DEFAULT_DHT_BOOTSTRAP, DiskSettings, EncryptionPolicy,
+    MAX_DISK_THREADS, MAX_METADATA_SIZE, NetworkSettings, SeedLimits, Settings,
 };
 pub use status::{FileStatus, PeerStatus, TorrentState, TorrentStatus, TrackerStatus};
 pub use storage::{CacheStats, FileStamp, MoveMode, StorageError};

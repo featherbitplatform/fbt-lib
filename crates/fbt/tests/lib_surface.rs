@@ -3,23 +3,23 @@
 #![allow(dead_code, unused_imports, clippy::too_many_arguments)]
 
 use fbt::{
-    AddTorrent, Bitfield, BitfieldError, BlockRef, ConnectionSettings, DEFAULT_DHT_BOOTSTRAP,
-    DecodeError, DhtStats, DisconnectReason, EncryptionPolicy, Event, EventMask, EventStream,
-    FileEntry, FileLayout, FileSlice, FsStorage, Info, InfoHashV1, InfoHashV2, InfoHashes,
-    LayoutError, ListenError, MAX_DISPLAY_CHARS, MAX_METADATA_SIZE, Magnet, MagnetError,
-    MemStorage, Metainfo, MetainfoError, ParseInfoHashError, PeerId, PeerSource, PieceLayout,
-    Priority, RedirectPolicy, RelPath, RemoveMode, Session, SessionError, Settings, Storage,
-    TorrentHandle, TorrentSource, TorrentState, TorrentStatus, TrackerConfig, TrackerError,
-    Transport, display_safe,
+    AddTorrent, AllocationMode, Bitfield, BitfieldError, BlockRef, ConnectionSettings,
+    DEFAULT_DHT_BOOTSTRAP, DecodeError, DhtStats, DisconnectReason, EncryptionPolicy, Event,
+    EventMask, EventStream, FileEntry, FileLayout, FileSlice, FsStorage, Info, InfoHashV1,
+    InfoHashV2, InfoHashes, LayoutError, ListenError, MAX_DISPLAY_CHARS, MAX_METADATA_SIZE, Magnet,
+    MagnetError, MemStorage, Metainfo, MetainfoError, ParseInfoHashError, PeerId, PeerSource,
+    PieceLayout, Priority, RedirectPolicy, RelPath, RemoveMode, Session, SessionError, Settings,
+    Storage, TorrentHandle, TorrentSource, TorrentState, TorrentStatus, TrackerConfig,
+    TrackerError, Transport, display_safe,
 };
 use fbt::{
     BlockReason, FileStatus, IpFilter, MoveMode, PeerStatus, QueueSettings, SeedLimits,
     TrackerStatus,
 };
 use fbt::{
-    CacheStats, ChokingAlgorithm, ExternalIpSource, FileReader, MapMethod, MapProtocol, MixedMode,
-    NetworkSettings, PeerClassLimits, ProxyConfig, ProxyKind, RateLimit, ReadAhead,
-    SeedChokingAlgorithm, StorageError, StreamError,
+    CacheStats, ChokingAlgorithm, DiskSettings, ExternalIpSource, FileReader, MapMethod,
+    MapProtocol, MixedMode, NetworkSettings, PeerClassLimits, ProxyConfig, ProxyKind, RateLimit,
+    ReadAhead, SeedChokingAlgorithm, StorageError, StreamError,
 };
 use fbt::{
     CreateError, CreateTorrent, MAX_CREATE_FILES, MAX_PIECE_LAYER_HASHES, MAX_V2_PIECES,
@@ -101,6 +101,8 @@ fn names(
     _: Option<SeedLimits>,
     _: Option<NetworkSettings>,
     _: Option<ConnectionSettings>,
+    _: Option<AllocationMode>,
+    _: Option<DiskSettings>,
 ) {
 }
 
@@ -356,6 +358,15 @@ async fn queue_methods(s: &Session, h: &TorrentHandle, e: &Event) {
     assert_eq!(conv.connection(), conn);
     let _: ConnectionSettings = s.connection_settings();
     let _: Result<(), SessionError> = s.set_connection_settings(conn).await;
+    let disk = DiskSettings::new(1 << 20, AllocationMode::Full, true);
+    let _: (u64, AllocationMode, bool) =
+        (disk.cache_size, disk.allocation, disk.recheck_on_completion);
+    let _: bool = disk == DiskSettings::new(1 << 20, AllocationMode::Full, true);
+    let mut conv = Settings::default();
+    conv.set_disk(disk);
+    assert_eq!(conv.disk(), disk);
+    let _: DiskSettings = s.disk_settings();
+    let _: Result<(), SessionError> = s.set_disk_settings(disk).await;
     let _: Result<(), SessionError> = h.set_auto_managed(true).await;
     let _: Result<(), SessionError> = h.set_queue_position(usize::MAX).await;
     let st = h.status();

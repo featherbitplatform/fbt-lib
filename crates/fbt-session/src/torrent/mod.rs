@@ -115,6 +115,12 @@ pub(crate) enum Cmd {
         keep: usize,
         tx: oneshot::Sender<()>,
     },
+    /// The session's disk settings changed: the setter waits for every
+    /// torrent before it returns, so this arm flushes the torrent's dirty
+    /// pieces and answers once they are on disk.
+    DiskSettingsChanged {
+        tx: oneshot::Sender<()>,
+    },
     /// A new stack (generation `generation`) is installed: restart the DHT
     /// announcer and re-announce to the trackers and the DHT at once.
     NetworkReady(u64),
@@ -826,6 +832,12 @@ impl TorrentHandle {
     ) -> Result<(), SessionError> {
         self.call(|tx| Cmd::ConnectionSettingsChanged { keep, tx })
             .await
+    }
+
+    /// Tells the actor the session's disk settings changed; returns once
+    /// the torrent's dirty pieces are on disk.
+    pub(crate) async fn disk_settings_changed(&self) -> Result<(), SessionError> {
+        self.call(|tx| Cmd::DiskSettingsChanged { tx }).await
     }
 
     /// Tells the actor, without waiting, that stack `generation` is

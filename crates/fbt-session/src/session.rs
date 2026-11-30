@@ -28,7 +28,7 @@ use crate::netstack::NetStack;
 use crate::proxy_health::{ProxyHealth, build_failed_state, classify, spawn as spawn_proxy_health};
 use crate::queue::{QueueEntry, QueueSettings, is_slow, plan, running_since};
 use crate::resume::{ResumeError, ResumeState, SessionState, decode_resume};
-use crate::settings::{ConnectionSettings, NetworkSettings, SeedLimits, Settings};
+use crate::settings::{ConnectionSettings, DiskSettings, NetworkSettings, SeedLimits, Settings};
 use crate::status::TorrentStatus;
 use crate::storage::cache::{CacheBudget, CacheStats};
 use crate::storage::{FsStorage, Storage};
@@ -244,6 +244,8 @@ pub(crate) struct Shared {
     /// The connection limits, the encryption policy and the PEX switch
     /// ([`Session::set_connection_settings`]).
     pub connection: Mutex<ConnectionSettings>,
+    /// The disk settings ([`Session::set_disk_settings`]).
+    pub disk_settings: Mutex<DiskSettings>,
 }
 
 /// BEP 55 holepunch messages handled, over every torrent of the session.
@@ -361,6 +363,14 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The disk settings' current value.
+    pub(crate) fn disk_settings(&self) -> DiskSettings {
+        *self
+            .disk_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A `Shared` for unit tests of the torrent actors and the session helpers:
@@ -375,6 +385,7 @@ impl Shared {
             ProxyHealth::new(ProxyState::NotSet, events.clone(), net_gen.subscribe());
         let seed_limits = settings.seed_limits();
         let connection = settings.connection();
+        let disk_settings = settings.disk();
         Arc::new(Shared {
             settings: Arc::new(settings),
             peer_id: PeerId::generate(),
@@ -396,6 +407,7 @@ impl Shared {
             queue_dirty: Notify::new(),
             seed_limits: Mutex::new(seed_limits),
             connection: Mutex::new(connection),
+            disk_settings: Mutex::new(disk_settings),
         })
     }
 }
@@ -1133,13 +1145,14 @@ impl Session {
         // `max_peers_global` pending handshakes.
         let listener_state = Arc::new(ListenerState::new(settings.max_peers_global));
         let disk = DiskPool::new(settings.disk_threads, settings.max_active_checks);
-        let cache = Arc::new(CacheBudget::new(settings.cache_size));
+        let cache = Arc::new(CacheBudget::new(settings.disk().cache_size));
         let bandwidth = Arc::new(Bandwidth::new(&settings));
         bandwidth.spawn_rebalance();
         let external_ip = Arc::new(ExternalIp::new(events.clone()));
         let queue = Mutex::new(settings.queue.clone());
         let seed_limits = Mutex::new(settings.seed_limits());
         let connection = Mutex::new(settings.connection());
+        let disk_settings = Mutex::new(settings.disk());
         // Everything a session sends with lives in one stack, built here as
         // generation 1. The proxy is classified first (F2), so `build` knows
         // whether to bind UDP (a relay that came back) or nothing (a proxy
@@ -1174,6 +1187,7 @@ impl Session {
             queue_dirty: Notify::new(),
             seed_limits,
             connection,
+            disk_settings,
         });
         let inner = Arc::new(SessionInner {
             shared: Arc::clone(&shared),
@@ -1472,8 +1486,9 @@ impl Session {
             .map_err(dht_error)
     }
 
-    /// Bytes held by the write-back cache of every torrent, against
-    /// [`Settings::cache_size`].
+    /// Bytes held by the write-back cache of every torrent, against the
+    /// current limit ([`Settings::cache_size`] as set at startup or by the
+    /// last [`set_disk_settings`](Self::set_disk_settings)).
     pub fn cache_stats(&self) -> CacheStats {
         self.inner.shared.cache.stats()
     }
@@ -1592,6 +1607,50 @@ impl Session {
     /// [`set_connection_settings`](Self::set_connection_settings).
     pub fn connection_settings(&self) -> ConnectionSettings {
         self.inner.shared.connection_settings()
+    }
+
+    /// Replaces the disk settings ([`Settings::cache_size`],
+    /// [`Settings::allocation`], [`Settings::recheck_on_completion`]) on the
+    /// running session. A smaller cache size writes every dirty piece
+    /// before this returns (a torrent's actor is told to flush); a larger
+    /// or equal size leaves them alone. The allocation mode applies to
+    /// torrents added after the change; the recheck switch is read when a
+    /// completion flush lands. Setting the value already in effect does
+    /// nothing: no command, no flush. Fails with
+    /// [`SessionError::Shutdown`] once the session is shutting down.
+    pub async fn set_disk_settings(&self, d: DiskSettings) -> Result<(), SessionError> {
+        let _guard = self.inner.change.lock().await;
+        let shared = &self.inner.shared;
+        if shared.is_shutdown() {
+            return Err(SessionError::Shutdown);
+        }
+        // Both decisions are made under the lock, against the value stored
+        // now: a concurrent change may have applied since the caller read it.
+        let current = shared.disk_settings();
+        if current == d {
+            return Ok(());
+        }
+        *shared
+            .disk_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = d;
+        let shrinking = d.cache_size < current.cache_size;
+        shared.cache.set_limit(d.cache_size);
+        // A smaller size flushes down: each torrent's actor is told to
+        // flush its dirty pieces, and the setter waits for every one.
+        if shrinking {
+            for h in self.torrents() {
+                let _ = h.disk_settings_changed().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The disk settings: [`Settings::cache_size`], [`Settings::allocation`]
+    /// and [`Settings::recheck_on_completion`], or the last
+    /// [`set_disk_settings`](Self::set_disk_settings).
+    pub fn disk_settings(&self) -> DiskSettings {
+        self.inner.shared.disk_settings()
     }
 
     /// The number of peers each torrent may keep under the global limit, in
