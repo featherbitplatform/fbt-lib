@@ -589,6 +589,12 @@ fn unbindable(port: u16) -> SocketAddr {
 /// refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_address_failing_since_the_start_does_not_block_a_port_change() {
+    // A host that binds addresses it does not have (Linux with
+    // `net.ipv4.ip_nonlocal_bind=1`, say) has no such address to offer.
+    if std::net::TcpListener::bind(unbindable(0)).is_ok() {
+        eprintln!("skipped: this host binds {}", unbindable(0).ip());
+        return;
+    }
     let s = session_on_own_port_and(settings(), &[unbindable(0)]).await;
     let old = s.local_addr();
     let before = s.network_settings();
@@ -619,5 +625,72 @@ async fn an_address_failing_since_the_start_does_not_block_a_port_change() {
     assert_eq!(errors[0].addr, unbindable(7));
     assert!(!errors[0].udp_only, "{errors:?}");
     assert_eq!(s.network_settings().listen_addrs, asked);
+    s.shutdown().await;
+}
+
+/// A session on its own loopback port whose UDP side the test holds, so it
+/// starts with a UDP-only listen error. Returns the session and the held
+/// UDP socket.
+async fn session_with_udp_held() -> (Session, UdpSocket) {
+    for _ in 0..20 {
+        let (addr, tcp, udp) = take_port().await;
+        drop(tcp);
+        let mut st = settings();
+        st.listen_addrs = vec![addr];
+        let Ok(s) = Session::new(st).await else {
+            continue;
+        };
+        let errors = s.listen_errors();
+        if s.local_addrs() == vec![addr]
+            && errors.len() == 1
+            && errors[0].addr == addr
+            && errors[0].udp_only
+        {
+            return (s, udp);
+        }
+        s.shutdown().await;
+    }
+    panic!("could not start a session with its UDP port held");
+}
+
+/// Asks `s` for `asked` and expects the change refused with `Bind` and
+/// nothing changed.
+async fn expect_refused(s: &Session, asked: Vec<SocketAddr>) {
+    let before = s.network_settings();
+    let addrs = s.local_addrs();
+    let errors = s.listen_errors();
+    let generation = s.net_generation();
+    let err = s
+        .set_network_settings(with_listen(s, asked.clone()))
+        .await
+        .expect_err("a change to a port in use was applied");
+    assert!(matches!(err, SessionError::Bind(_)), "{asked:?}: {err:?}");
+    assert_eq!(s.local_addrs(), addrs, "the sockets changed");
+    assert_eq!(s.listen_errors(), errors, "the listen errors changed");
+    assert_eq!(s.network_settings(), before, "the settings changed");
+    assert_eq!(s.net_generation(), generation, "the stack was rebuilt");
+}
+
+/// A UDP-only listen error is a problem with that port, not with the host:
+/// it does not make its IP tolerated, so a new port in use there is refused
+/// like anywhere else (here after an address that binds, which a tolerated
+/// IP would have let through, leaving that port unlistened).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_udp_only_listen_error_does_not_excuse_a_port_in_use() {
+    let (s, _udp) = session_with_udp_held().await;
+    let taken = TcpListener::bind(loopback(0)).await.unwrap();
+    expect_refused(&s, vec![loopback(0), taken.local_addr().unwrap()]).await;
+    s.shutdown().await;
+}
+
+/// Where an IP did fail at the start because a port was in use, a new port
+/// in use there is still refused: only a host that lacks the address is
+/// tolerated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_port_in_use_is_refused_on_an_ip_that_failed_before() {
+    let (held, _held_tcp, _held_udp) = take_port().await;
+    let s = session_on_own_port_and(settings(), &[held]).await;
+    let taken = TcpListener::bind(loopback(0)).await.unwrap();
+    expect_refused(&s, vec![loopback(0), taken.local_addr().unwrap()]).await;
     s.shutdown().await;
 }

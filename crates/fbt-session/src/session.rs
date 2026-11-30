@@ -943,11 +943,13 @@ impl SessionInner {
         // old stack still runs: one address that cannot be bound in full
         // fails the change right here, with nothing touched (the same
         // sockets, the same stored settings, the same proxy health, no peer
-        // closed). Two exceptions. An address whose IP already failed on the
-        // running stack (in its listen errors: an interface or family this
-        // host does not have, as `[::]` without IPv6 in the default list)
-        // is bound tolerantly, as at the start, so such a host can still
-        // move its port; only if nothing binds at all is the change refused.
+        // closed). Two exceptions. An address whose IP could not be bound at
+        // all on the running stack (a listen error that is not UDP-only: an
+        // interface or family this host does not have, as `[::]` without
+        // IPv6 in the default list) is bound tolerantly, as at the start,
+        // so such a host can still move its port; a port in use or refused
+        // ("permission denied") is still refused there, and if nothing
+        // binds at all the change is refused.
         // And an address the running stack holds (an explicit port kept
         // from the old list) cannot be bound beside it: it is bound after
         // the old stack is shut down, as every rebuild does. The pre-bound
@@ -956,7 +958,14 @@ impl SessionInner {
         let bound: Vec<Prebound> = if listen_changed {
             let applied = net.effective();
             let bind_udp = relay.is_none() && applied.proxy.kind == ProxyKind::None;
-            let degraded: Vec<IpAddr> = old.listen_errors.iter().map(|e| e.addr.ip()).collect();
+            // The IPs that could not be bound at all: a UDP-only error is
+            // a problem with a port, not with the host.
+            let degraded: Vec<IpAddr> = old
+                .listen_errors
+                .iter()
+                .filter(|e| !e.udp_only)
+                .map(|e| e.addr.ip())
+                .collect();
             prebind(
                 &probe,
                 &applied,
@@ -1235,13 +1244,15 @@ impl Session {
     /// cannot be bound the change fails with [`SessionError::Bind`] and the
     /// session keeps running as it was: the same sockets, the same stored
     /// settings, the same proxy state, no peer closed. Two exceptions. An
-    /// address whose IP already failed on the running session (one of
-    /// [`listen_errors`](Self::listen_errors): an interface or address
+    /// address whose IP could not be bound at all on the running session
+    /// (one of [`listen_errors`](Self::listen_errors) that is not
+    /// [`udp_only`](crate::ListenError::udp_only): an interface or address
     /// family the host does not have, such as `[::]` on a host without
     /// IPv6) is bound as at the start: a failure is reported in
-    /// `listen_errors` again and does not fail the change, unless no
-    /// address binds at all (then the change fails with
-    /// [`SessionError::Bind`] and nothing changes). And an address kept
+    /// `listen_errors` again and does not fail the change, unless it is a
+    /// port in use or a permission denied (a problem with the port, not the
+    /// host: refused as anywhere else) or no address binds at all (then the
+    /// change fails with [`SessionError::Bind`] and nothing changes). And an address kept
     /// from the old list with an explicit port, or overlapping one the
     /// running session listens on (a wildcard and a specific address on the
     /// same port), can only be bound once the old sockets are closed, as an
