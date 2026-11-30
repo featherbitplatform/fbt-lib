@@ -594,3 +594,91 @@ async fn connections_leave_from_the_bound_address() {
     );
     l.session.shutdown().await;
 }
+
+/// A proxy stand-in that accepts and never answers (a SOCKS5 greeting waits
+/// for ever), counting the connections it accepted and the ones the client
+/// closed (a read that returns 0 or fails). Returns its address and the two
+/// counts.
+async fn stalling_proxy(on: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind(on).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (a, c) = (Arc::clone(&accepted), Arc::clone(&closed));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            a.fetch_add(1, Ordering::SeqCst);
+            let c = Arc::clone(&c);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 512];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, accepted, closed)
+}
+
+/// A health probe in flight belongs to the value stored when it began: a
+/// change to a bound value stops it. An unbound session's SOCKS5 proxy is
+/// down, so its health task keeps probing; the proxy then comes up and
+/// stalls the probe's handshake (the dial is unbound and would wait out the
+/// 20 s `connect_timeout`). The session is then bound to loopback with no
+/// proxy: the stalled probe's connection must be closed within 2 s, and no
+/// further operation to the proxy may follow.
+///
+/// What is waited on: the stand-in having accepted the probe's connection
+/// (deadline 10 s), then its count of closed connections (deadline 2 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_stops_a_health_probe_in_flight() {
+    let cap = audit::capture();
+    // A loopback port nothing listens on yet: the proxy is down at the start.
+    let port_holder = std::net::TcpListener::bind(SocketAddr::new(loopback(), 0)).unwrap();
+    let proxy_addr = port_holder.local_addr().unwrap();
+    drop(port_holder);
+    let mut st = settings();
+    st.connect_timeout = Duration::from_secs(20);
+    st.proxy = socks5(proxy_addr);
+    let s = Session::new(st).await.unwrap();
+
+    let (_, accepted, closed) = stalling_proxy(proxy_addr).await;
+    assert!(
+        wait_until(|| accepted.load(Ordering::SeqCst) > 0, SOON).await,
+        "the health task never probed the proxy"
+    );
+    let before = closed.load(Ordering::SeqCst);
+
+    let mut net = s.network_settings();
+    net.bind = Some(vec![loopback()]);
+    net.listen_addrs = vec![SocketAddr::new(loopback(), 0)];
+    net.proxy = ProxyConfig::default();
+    let _ = cap.take();
+    tokio::time::timeout(SOON, s.set_network_settings(net))
+        .await
+        .expect("the change waited on the probe")
+        .unwrap();
+    assert!(
+        wait_until(
+            || closed.load(Ordering::SeqCst) > before,
+            Duration::from_secs(2)
+        )
+        .await,
+        "the probe in flight kept its connection to the proxy open"
+    );
+    tokio::time::sleep(QUIET).await;
+    let to_proxy: Vec<Outbound> = socket_ops(&cap.take())
+        .into_iter()
+        .filter(|o| matches!(o, Outbound::TcpConnect(a) | Outbound::UdpSend(a) if *a == proxy_addr))
+        .collect();
+    assert!(
+        to_proxy.is_empty(),
+        "the proxy was dialled after the change: {to_proxy:?}"
+    );
+    s.shutdown().await;
+}

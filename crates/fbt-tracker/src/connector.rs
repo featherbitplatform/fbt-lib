@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -42,21 +43,55 @@ const MAX_GUARDED_ADDRESSES: usize = 64;
 /// one address after another, so a check made once, before the first of them, leaves every
 /// later dial to run on the replaced stack. It is created once per client and shared by every
 /// connector that client builds.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Closed(Arc<AtomicBool>);
+///
+/// It also ends what is already in flight: a dial in progress ([`dial_one`], the dial to a
+/// proxy) and a request of the client ([`TrackerClient`](crate::TrackerClient)'s methods) wait
+/// on it beside their own work and stop when it is set, dropping their sockets, so a replaced
+/// stack's socket does not keep sending (a SYN being retransmitted, an unbound UDP announce)
+/// after the session has moved on.
+#[derive(Clone, Debug)]
+pub(crate) struct Closed(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for Closed {
+    fn default() -> Closed {
+        Closed::new()
+    }
+}
 
 impl Closed {
     pub(crate) fn new() -> Closed {
-        Closed(Arc::new(AtomicBool::new(false)))
+        Closed(Arc::new(tokio::sync::watch::channel(false).0))
     }
 
-    /// Marks the stack closed: nothing else on its connectors may resolve or dial.
+    /// Marks the stack closed: nothing else on its connectors may resolve or dial, and what is
+    /// in flight stops.
     pub(crate) fn set(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.send_replace(true);
     }
 
     pub(crate) fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        *self.0.borrow()
+    }
+
+    /// Completes once the flag is set (at once if it already is).
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.0.subscribe();
+        // The sender lives in `self`, so the channel cannot close under us.
+        let _ = rx.wait_for(|closed| *closed).await;
+    }
+
+    /// Runs `fut` unless the flag is set first: `None` when it was (checked before every poll of
+    /// `fut`), and `fut` is then dropped, closing whatever socket it held.
+    pub(crate) async fn or_closed<F: Future>(&self, fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let mut closed = std::pin::pin!(self.wait());
+        std::future::poll_fn(|cx| {
+            if closed.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            fut.as_mut().poll(cx).map(Some)
+        })
+        .await
     }
 
     /// The error a request refused on a replaced stack ends with.
@@ -397,7 +432,12 @@ impl tower_service::Service<Uri> for ProxyConnector {
                     if closed.is_set() {
                         return Err(closed.refuse());
                     }
-                    let stream = connect_tcp_from(&proxy, target, timeout, bind.as_deref()).await?;
+                    // The dial to the proxy and the tunnel negotiation stop when the stack is
+                    // replaced meanwhile, closing the socket.
+                    let stream = closed
+                        .or_closed(connect_tcp_from(&proxy, target, timeout, bind.as_deref()))
+                        .await
+                        .ok_or_else(|| closed.refuse())??;
                     Ok(TokioIo::new(stream))
                 })
             }
@@ -510,9 +550,15 @@ fn dial_one(addr: SocketAddr, closed: Closed, bind: Bind) -> Dial {
         }
         // The dial and its record, in the same step (N1): by name or by literal, successful or
         // not, every direct dial is visible to the outbound audit.
-        fbt_net::tcp::connect(addr, bind.as_deref())
+        // A dial still in flight when the stack is replaced (a SYN being retransmitted) stops
+        // there and drops its socket.
+        match closed
+            .or_closed(fbt_net::tcp::connect(addr, bind.as_deref()))
             .await
-            .map_err(Into::into)
+        {
+            Some(r) => r.map_err(Into::into),
+            None => Err(closed.refuse()),
+        }
     })
 }
 

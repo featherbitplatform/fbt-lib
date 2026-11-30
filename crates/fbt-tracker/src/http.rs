@@ -161,6 +161,11 @@ impl HttpClient {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.is_set()
     }
+
+    /// The flag [`close`](Self::close) sets, for a request to stop on.
+    pub(crate) fn closed(&self) -> &Closed {
+        &self.closed
+    }
     /// Three clients over the same TLS setup: announces go through `proxy` when it sets
     /// `proxy_trackers`, web seeds and their guarded redirect hops when it sets `proxy_peers`.
     /// Proxy round trips are bounded by `cfg.http_timeout`.

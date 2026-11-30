@@ -500,7 +500,13 @@ pub(crate) struct SessionInner {
     /// Serialises [`rebuild`](Self::rebuild) and the teardown, so two
     /// runtime changes apply one after the other and one never races the
     /// shutdown.
-    change: tokio::sync::Mutex<()>,
+    pub(crate) change: tokio::sync::Mutex<()>,
+    /// Bumped by every network change, under [`change`](Self::change) and
+    /// before the closed stack is installed: the health task's probe in
+    /// flight (`proxy_health::probe_once`) waits on it beside its dial and
+    /// stops when it moves, so a probe of the previous value (an unbound
+    /// one, say) does not keep sending once a change has begun.
+    pub(crate) probe_cancel: watch::Sender<u64>,
     /// The DHT's state to hand to the next stack: the session's
     /// [`Settings::dht_state`] at first, then whatever the last stack's DHT
     /// gave up. Kept here (not in the settings) so a change that fails
@@ -923,6 +929,10 @@ impl SessionInner {
         if !force && current == net && !self.shared.net().closed {
             return Ok(false);
         }
+        // A change begins: a health probe in flight belongs to the value
+        // stored until now, and stops here (dropping its socket) rather than
+        // keep dialling, maybe unbound, while the new value applies (N1).
+        self.probe_cancel.send_modify(|g| *g = g.wrapping_add(1));
         // With the proxy changed, every connection must be redialled through
         // the new one; likewise with the bind addresses changed, since a
         // connected socket stays on the address it was bound to. Without
@@ -1206,6 +1216,7 @@ impl Session {
             registry: Mutex::new(Registry::default()),
             listeners: Mutex::new(Vec::new()),
             change: tokio::sync::Mutex::new(()),
+            probe_cancel: watch::channel(0).0,
             dht_state: Mutex::new(dht_state),
         });
         // The accept loops, LSD and port-mapping routers and the watchers,

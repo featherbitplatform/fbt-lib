@@ -280,8 +280,9 @@ pub struct Settings {
     ///   in `listen_addrs`, an unspecified address, an IPv4-mapped IPv6
     ///   address (`::ffff:a.b.c.d`, the IPv4 address under another name, and
     ///   the IPv4 wildcard for `::ffff:0.0.0.0`) and a link-local IPv6 address
-    ///   (`fe80::/10`, which needs a scope id an `IpAddr` cannot carry). uTP, the DHT and UDP trackers send from
-    ///   the listen sockets, so they leave from those addresses too; a UDP
+    ///   (`fe80::/10`, which needs a scope id an `IpAddr` cannot carry), and
+    ///   multicast and broadcast addresses. uTP, the DHT and UDP trackers
+    ///   send from the listen sockets, so they leave from those addresses too; a UDP
     ///   tracker of a family without a listen socket is sent from a socket
     ///   bound to that family's address in `addrs` (none without one), and a
     ///   SOCKS5 relay's UDP socket is bound to its family's address (the
@@ -1126,8 +1127,8 @@ pub struct NetworkSettings {
     /// [`Settings::bind`] (default `None`: the OS picks); source addresses,
     /// not an interface binding (routing stays the system's). With `Some`,
     /// every `listen_addrs` entry must use one of them (a wildcard is
-    /// refused; unspecified, IPv4-mapped and link-local IPv6 addresses are
-    /// refused in both lists) and `listen_addrs` may be empty;
+    /// refused; unspecified, IPv4-mapped, link-local IPv6, multicast and
+    /// broadcast addresses are refused in both lists) and `listen_addrs` may be empty;
     /// `Some(vec![])` dials and listens on nothing. An IPv4-mapped IPv6
     /// destination counts as IPv6 and is not dialled without an IPv6 address
     /// here. Host names are still looked up with the system resolver, which
@@ -1387,7 +1388,15 @@ mod tests {
         // IPv4-mapped (the IPv4 wildcard among them) and link-local IPv6
         // addresses are refused in `bind` and, while bound, as listen
         // addresses.
-        for bad in ["::ffff:0.0.0.0", "::ffff:127.0.0.1", "fe80::1", "::"] {
+        for bad in [
+            "::ffff:0.0.0.0",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "::",
+            "239.192.152.143",
+            "255.255.255.255",
+            "ff02::1",
+        ] {
             let ip: IpAddr = bad.parse().unwrap();
             let e = check_listen_addrs(&[], Some(&[lo, ip])).unwrap_err();
             assert!(e.starts_with("bind must not hold"), "{bad}: {e}");

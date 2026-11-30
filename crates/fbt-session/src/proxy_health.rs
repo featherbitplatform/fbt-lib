@@ -579,10 +579,27 @@ async fn run(inner: Weak<SessionInner>, health: Arc<ProxyHealth>, base: Duration
 /// it wires the new stack's relay watcher, so nothing here can report a lost
 /// relay reachable (P1).
 async fn probe_once(inner: &Arc<SessionInner>) {
-    let net = inner.network();
+    // The value to probe and the cancellation to watch are read together
+    // under the change lock: a change either has not begun (its bump comes
+    // after this subscription and stops the probe) or has completed (the
+    // value read is its own). Never a value a change in progress replaces
+    // with the probe still running (N1).
+    let (net, mut cancel) = {
+        let _guard = inner.change.lock().await;
+        let mut cancel = inner.probe_cancel.subscribe();
+        cancel.borrow_and_update();
+        (inner.network(), cancel)
+    };
     let mut settings = (*inner.shared.settings).clone();
     settings.set_network(net.clone());
-    let (state, relay) = classify(&settings).await;
+    // A change that begins while the proxy is dialled stops the dial: the
+    // future is dropped with its socket, and the health task starts again
+    // from the value the change stores.
+    let (state, relay) = tokio::select! {
+        biased;
+        _ = cancel.changed() => return,
+        r = classify(&settings) => r,
+    };
     // The stack installed now is the closed placeholder: a change that could
     // not build its own left it behind, and no state but a rebuilt stack
     // brings a network back (I1).

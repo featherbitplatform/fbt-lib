@@ -20,12 +20,18 @@ use tokio::net::{TcpSocket, TcpStream};
 /// bound to it is unbound), an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`:
 /// on a dual-stack socket `::ffff:0.0.0.0` is the IPv4 wildcard, and a mapped
 /// address is the IPv4 one under another name) and a link-local IPv6 address
-/// (`fe80::/10`: it needs a scope id, which an `IpAddr` does not carry).
+/// (`fe80::/10`: it needs a scope id, which an `IpAddr` does not carry), and
+/// multicast and broadcast addresses (IPv4 multicast, `255.255.255.255`,
+/// IPv6 multicast), which are destinations, never a source.
 pub fn bind_addr_problem(ip: IpAddr) -> Option<&'static str> {
     if ip.is_unspecified() {
         return Some("the unspecified address");
     }
+    if ip.is_multicast() {
+        return Some("a multicast address");
+    }
     match ip {
+        IpAddr::V4(v4) if v4.is_broadcast() => Some("the broadcast address"),
         IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Some("an IPv4-mapped IPv6 address"),
         IpAddr::V6(v6) if v6.is_unicast_link_local() => Some("a link-local IPv6 address"),
         _ => None,
@@ -124,6 +130,11 @@ mod tests {
             "::ffff:0.0.0.0",
             "::ffff:127.0.0.1",
             "fe80::1",
+            "224.0.0.1",
+            "239.192.152.143",
+            "255.255.255.255",
+            "ff02::1",
+            "ff15::efc0:988f",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
             assert!(bind_addr_problem(ip).is_some(), "{bad}");

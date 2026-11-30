@@ -521,7 +521,16 @@ async fn fetch(
                 let got = tracker
                     .fetch_range_paced(&url, range, &pace, policy)
                     .await
-                    .map_err(|e| FetchError::from_tracker(&e))?;
+                    .map_err(|e| {
+                        // The stack this fetch belongs to was replaced and its
+                        // client closed, which ends the request: the seed did
+                        // nothing wrong, so no failure and no backoff.
+                        if tracker.is_closed() {
+                            FetchError::cancelled()
+                        } else {
+                            FetchError::from_tracker(&e)
+                        }
+                    })?;
                 buf.extend_from_slice(&got);
             }
             Part::Zeros(n) => {
