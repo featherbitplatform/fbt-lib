@@ -90,12 +90,20 @@ pub(crate) struct ListenerState {
     /// Throttles the reports of refused connections.
     blocked_reports: Mutex<BlockedReports>,
     /// The permits the semaphore holds in total (available plus the ones
-    /// in flight), kept in step by [`set_pending_limit`] and by the
-    /// forgetting of a permit that comes back.
-    installed: Mutex<usize>,
-    /// Permits that could not be forgotten when the limit was lowered
-    /// (held by in-flight handshakes); forgotten as they come back.
-    forget_debt: Mutex<usize>,
+    /// in flight) and the permits that could not be forgotten when the
+    /// limit was lowered (held by in-flight handshakes): one lock for the
+    /// whole adjustment, so a raise and a lower never interleave.
+    pending_limit: Mutex<PendingLimit>,
+}
+
+/// The pending-handshake semaphore's bookkeeping: `installed` is the number
+/// of permits the semaphore holds in total (available plus the ones in
+/// flight), `debt` the permits that could not be forgotten when the limit
+/// was lowered (held by in-flight handshakes; forgotten as they come back).
+#[derive(Debug)]
+struct PendingLimit {
+    installed: usize,
+    debt: usize,
 }
 
 impl ListenerState {
@@ -105,8 +113,10 @@ impl ListenerState {
             pending: Arc::new(Semaphore::new(permits)),
             per_ip: Mutex::new(HashMap::new()),
             blocked_reports: Mutex::new(BlockedReports::default()),
-            installed: Mutex::new(permits),
-            forget_debt: Mutex::new(0),
+            pending_limit: Mutex::new(PendingLimit {
+                installed: permits,
+                debt: 0,
+            }),
         }
     }
 
@@ -116,33 +126,21 @@ impl ListenerState {
     /// Never blocks.
     pub(crate) fn set_pending_limit(&self, limit: usize) {
         let permits = limit.clamp(1, Semaphore::MAX_PERMITS);
-        let installed = *self
-            .installed
+        let mut limit = self
+            .pending_limit
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if permits == installed {
+        if permits == limit.installed {
             return;
         }
-        if permits > installed {
-            self.pending.add_permits(permits - installed);
-            *self
-                .installed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = permits;
-            *self
-                .forget_debt
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = 0;
+        if permits > limit.installed {
+            self.pending.add_permits(permits - limit.installed);
+            limit.installed = permits;
+            limit.debt = 0;
         } else {
-            let reduced = self.pending.forget_permits(installed - permits);
-            *self
-                .installed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = installed - reduced;
-            *self
-                .forget_debt
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = (installed - permits) - reduced;
+            let reduced = self.pending.forget_permits(limit.installed - permits);
+            limit.debt = (limit.installed - permits) - reduced;
+            limit.installed -= reduced;
         }
     }
 
@@ -189,10 +187,6 @@ struct PendingHandshake {
 
 impl Drop for PendingHandshake {
     fn drop(&mut self) {
-        // The owned permit releases at once: the semaphore gains one.
-        if let Some(permit) = self._permit.take() {
-            drop(permit);
-        }
         let mut map = self
             .state
             .per_ip
@@ -204,23 +198,29 @@ impl Drop for PendingHandshake {
                 map.remove(&self.ip);
             }
         }
-        // A permit forgotten when the limit was lowered: the handshake that
-        // came back is forgotten too, so the total stays at the new limit.
-        let mut debt = self
+        drop(map);
+        let Some(permit) = self._permit.take() else {
+            return;
+        };
+        // The bookkeeping is read and the permit is spent under the same
+        // lock, so no accept can take a permit between the two.
+        let mut limit = self
             .state
-            .forget_debt
+            .pending_limit
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if *debt > 0 {
-            *debt -= 1;
-            drop(debt);
-            let mut installed = self
-                .state
-                .installed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *installed = installed.saturating_sub(1);
-            self.state.pending.forget_permits(1);
+        if limit.debt > 0 {
+            // A permit forgotten when the limit was lowered: the handshake
+            // that came back is forgotten too, so the total stays at the
+            // new limit. The permit is forgotten, not released: an accept
+            // in between could not take it.
+            limit.debt -= 1;
+            limit.installed = limit.installed.saturating_sub(1);
+            drop(limit);
+            permit.forget();
+        } else {
+            drop(limit);
+            drop(permit);
         }
     }
 }

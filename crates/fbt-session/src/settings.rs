@@ -62,9 +62,7 @@ pub enum EncryptionPolicy {
 ///
 /// A session built with [`Settings::connection`] runs with these values; a
 /// later change replaces them on the running session. The two limits are
-/// refused when zero, as
-/// [`Settings::validate`](crate::Settings::validate) refuses a zero
-/// [`max_peers_per_ip`](crate::Settings::max_peers_per_ip).
+/// refused when zero, the same as the rest of [`Settings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]

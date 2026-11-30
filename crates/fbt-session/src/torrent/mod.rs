@@ -61,7 +61,6 @@ use crate::error::{SessionError, StreamError};
 use crate::event::PeerSource;
 use crate::peer::conn::PeerStream;
 use crate::session::{AddTorrent, Priority, RemoveMode, SessionInner, Shared, TorrentSource};
-use crate::settings::ConnectionSettings;
 use crate::status::{FileStatus, PeerStatus, TorrentState, TorrentStatus, TrackerStatus};
 use crate::storage::{MoveMode, Storage};
 use crate::stream::reader::ReaderLink;
@@ -101,8 +100,8 @@ pub(crate) enum Cmd {
         close_tcp: bool,
         tx: oneshot::Sender<()>,
     },
-    /// The session's connection settings changed: close the peers the new
-    /// encryption policy refuses (plaintext under `Forced`, encrypted under
+    /// The session's connection settings changed: close the peers the
+    /// encryption policy in effect refuses (plaintext under `Forced`, encrypted under
     /// `Disabled`; `Preferred` closes nobody) and the peers beyond the
     /// per-torrent and global limits (`keep`, the number of peers the
     /// session allows this torrent to keep), reported with
@@ -110,11 +109,9 @@ pub(crate) enum Cmd {
     /// and answer once done. The answer is what makes the change safe: the
     /// setter waits for every torrent before it returns.
     ConnectionSettingsChanged {
-        /// The value in effect when the change was sent.
-        current: ConnectionSettings,
-        /// The value in effect now.
-        new: ConnectionSettings,
         /// The number of peers this torrent may keep under the global limit.
+        /// The torrent acts on the value in effect when it handles the
+        /// command, not on a copy from when the change was sent.
         keep: usize,
         tx: oneshot::Sender<()>,
     },
@@ -130,8 +127,8 @@ pub(crate) enum Cmd {
     PieceLayersKnown(oneshot::Sender<usize>),
     /// Tests: how many times the actor's status tick has run.
     StatusTicks(oneshot::Sender<u64>),
-    /// The number of peers this torrent has connected now, the same count
-    /// the status snapshot publishes (`connected` and not closing).
+    /// The number of peers this torrent holds a slot for now: connected
+    /// ones and connections still in their handshake, not the ones closing.
     PeerCount(oneshot::Sender<usize>),
     /// An accepted connection whose handshake names this torrent.
     Incoming {
@@ -825,17 +822,10 @@ impl TorrentHandle {
     /// once it closed the peers the new settings require.
     pub(crate) async fn connection_settings_changed(
         &self,
-        current: ConnectionSettings,
-        new: ConnectionSettings,
         keep: usize,
     ) -> Result<(), SessionError> {
-        self.call(|tx| Cmd::ConnectionSettingsChanged {
-            current,
-            new,
-            keep,
-            tx,
-        })
-        .await
+        self.call(|tx| Cmd::ConnectionSettingsChanged { keep, tx })
+            .await
     }
 
     /// Tells the actor, without waiting, that stack `generation` is
@@ -890,9 +880,9 @@ impl TorrentHandle {
         self.call(Cmd::StatusTicks).await.unwrap_or(0)
     }
 
-    /// The number of peers this torrent has connected now — the same count
-    /// the status snapshot publishes (`connected` and not closing), read
-    /// from the actor rather than a cached snapshot. The session asks for
+    /// The number of peers this torrent holds a slot for now (connected
+    /// ones and connections still in their handshake, not the ones
+    /// closing), read from the actor rather than a cached snapshot. The session asks for
     /// it when it splits the global limit between torrents.
     pub(crate) async fn peer_count(&self) -> usize {
         self.call(Cmd::PeerCount).await.unwrap_or(0)

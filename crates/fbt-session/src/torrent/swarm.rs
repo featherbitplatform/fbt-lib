@@ -25,7 +25,7 @@ use crate::peer::messages::PeerCommand;
 use crate::peer::transport::Transport;
 use crate::picker::PeerKey;
 use crate::session::{HolepunchCounters, dht_port_for, release, try_reserve};
-use crate::settings::{ConnectionSettings, EncryptionPolicy};
+use crate::settings::EncryptionPolicy;
 use crate::status::TorrentState;
 use fbt_wire::UT_PEX;
 
@@ -57,6 +57,17 @@ pub(super) enum ConnectOutcome {
     Replaced,
     /// It was closed as a duplicate of an older connection.
     Dropped,
+}
+
+/// Whether `policy` refuses a connection that is (or is not) `encrypted`:
+/// `Forced` refuses plain text, `Disabled` refuses encryption, `Preferred`
+/// refuses nothing.
+pub(super) fn refused_by(policy: EncryptionPolicy, encrypted: bool) -> bool {
+    match policy {
+        EncryptionPolicy::Forced => !encrypted,
+        EncryptionPolicy::Disabled => encrypted,
+        EncryptionPolicy::Preferred => false,
+    }
 }
 
 /// What a bad-metadata ban applies to.
@@ -728,40 +739,38 @@ impl Actor {
         }
     }
 
-    /// The session's connection settings changed: closes the peers the new
-    /// encryption policy refuses (a plaintext peer under `Forced`, an
+    /// The session's connection settings changed: closes the peers the
+    /// policy in effect now refuses (a plaintext peer under `Forced`, an
     /// encrypted one under `Disabled`; `Preferred` closes nobody), then the
     /// peers beyond the per-torrent and global limits, reported with
-    /// [`DisconnectReason::SettingsChanged`]. `keep` is the number of peers
-    /// the session allows this torrent to keep under the global limit.
-    /// PEX needs no close: the runtime value is read on the next tick, so
-    /// sending stops at once and resumes at the next PEX interval.
-    pub(super) fn on_connection_settings_changed(
-        &mut self,
-        current: ConnectionSettings,
-        new: ConnectionSettings,
-        keep: usize,
-    ) {
-        if current.encryption != new.encryption {
-            let keys: Vec<PeerKey> = self
-                .peers
-                .iter()
-                .filter(|(_, p)| p.connected && p.tx.is_some())
-                .filter(|(_, p)| {
-                    (new.encryption == EncryptionPolicy::Forced && !p.encrypted)
-                        || (new.encryption == EncryptionPolicy::Disabled && p.encrypted)
-                })
-                .map(|(k, _)| *k)
-                .collect();
-            for key in keys {
-                if let Some(p) = self.peers.get_mut(&key) {
-                    p.close_reason = Some(DisconnectReason::SettingsChanged);
-                }
-                self.close_peer(key);
+    /// [`DisconnectReason::SettingsChanged`]. The actor acts on the value
+    /// in effect when the command is handled, not on a copy from when the
+    /// change was sent: a concurrent change may have applied since. `keep`
+    /// is the number of peers the session allows this torrent to keep
+    /// under the global limit. PEX needs no close: the runtime value is
+    /// read on the next tick, so sending stops at once and resumes at the
+    /// next PEX interval.
+    pub(super) fn on_connection_settings_changed(&mut self, keep: usize) {
+        let current = self.shared.connection_settings();
+        // The encryption policy in effect: every connected peer whose
+        // connection it refuses is closed. A connection still in its
+        // handshake is judged when the handshake ends (`on_connected`):
+        // whether it is encrypted is not known before.
+        let keys: Vec<PeerKey> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.connected && p.tx.is_some())
+            .filter(|(_, p)| refused_by(current.encryption, p.encrypted))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some(p) = self.peers.get_mut(&key) {
+                p.close_reason = Some(DisconnectReason::SettingsChanged);
             }
+            self.close_peer(key);
         }
-        if !current.pex_enabled && new.pex_enabled {
-            // PEX resumes: every peer that advertised `ut_pex` gets its PEX
+        if self.pex_active() {
+            // PEX runs: every peer that advertised `ut_pex` gets its PEX
             // state back, and the next tick sends the message.
             for p in self.peers.values_mut() {
                 if p.pex.is_none() && p.ext.as_deref().is_some_and(|e| e.id_of(UT_PEX).is_some()) {
@@ -769,16 +778,15 @@ impl Actor {
                 }
             }
         }
-        let target = new.max_peers_per_torrent.min(keep);
-        let connected = self
-            .peers
-            .values()
-            .filter(|p| p.connected && p.tx.is_some())
-            .count();
-        let excess = connected.saturating_sub(target);
+        let target = current.max_peers_per_torrent.min(keep);
+        // Every live entry counts, connecting peers included: a dial in
+        // flight is a peer the limit must hold, and closing it cancels the
+        // dial. A peer already closing (no sender) is on its way out and
+        // neither counts nor is picked.
+        let total = self.live_peers();
+        let excess = total.saturating_sub(target);
         if excess > 0 {
-            let keys = self.excess_peers(excess);
-            for key in keys {
+            for key in self.excess_peers(excess) {
                 if let Some(p) = self.peers.get_mut(&key) {
                     p.close_reason = Some(DisconnectReason::SettingsChanged);
                 }
@@ -787,11 +795,20 @@ impl Actor {
         }
     }
 
-    /// The keys of the `n` peers to close, best first: while the torrent is
-    /// still downloading, a peer that is not a seed before a seed (the seed
-    /// goes last, so the only seed of a downloading torrent is never closed
-    /// while a non-seed could be closed); among equals, the one connected
-    /// most recently.
+    /// The peers that hold a slot and are not closing: connected ones and
+    /// connections still in their handshake (a dial in flight, an accepted
+    /// connection not caught up yet). What the session splits the global
+    /// limit by.
+    pub(super) fn live_peers(&self) -> usize {
+        self.peers.values().filter(|p| p.tx.is_some()).count()
+    }
+
+    /// The keys of the `n` peers to close, best first: a connecting peer
+    /// before any connected peer, then (while the torrent is still
+    /// downloading) a peer that is not a seed before a seed (the seed goes
+    /// last, so the only seed of a downloading torrent is never closed while
+    /// a non-seed could be closed); among equals, the one connected most
+    /// recently.
     fn excess_peers(&self, n: usize) -> Vec<PeerKey> {
         let downloading = matches!(
             self.state(),
@@ -800,27 +817,32 @@ impl Actor {
                 | TorrentState::DownloadingMetadata
                 | TorrentState::QueuedForChecking
         );
-        let mut peers: Vec<(PeerKey, bool, Option<Instant>)> = self
+        let mut peers: Vec<(PeerKey, bool, bool, Option<Instant>)> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.connected && p.tx.is_some())
-            .map(|(k, p)| (*k, p.is_seed(), p.connected_at))
+            .filter(|(_, p)| p.tx.is_some())
+            .map(|(k, p)| (*k, p.connected, p.is_seed(), p.connected_at))
             .collect();
         peers.sort_by(|a, b| {
-            let a_seed = downloading && a.1;
-            let b_seed = downloading && b.1;
-            a_seed.cmp(&b_seed).then_with(|| {
-                // Among equals, the one connected most recently first; a
-                // peer that never connected is the most recent of all.
-                match (a.2, b.2) {
-                    (None, None) => std::cmp::Ordering::Equal,
-                    (None, Some(_)) => std::cmp::Ordering::Less,
-                    (Some(_), None) => std::cmp::Ordering::Greater,
-                    (Some(a_at), Some(b_at)) => b_at.cmp(&a_at),
-                }
-            })
+            // A connecting peer is closed first, whatever it is.
+            a.1.cmp(&b.1)
+                .then_with(|| {
+                    let a_seed = downloading && a.2;
+                    let b_seed = downloading && b.2;
+                    a_seed.cmp(&b_seed)
+                })
+                .then_with(|| {
+                    // Among equals, the one connected most recently first; a
+                    // peer that never connected is the most recent of all.
+                    match (a.3, b.3) {
+                        (None, None) => std::cmp::Ordering::Equal,
+                        (None, Some(_)) => std::cmp::Ordering::Less,
+                        (Some(_), None) => std::cmp::Ordering::Greater,
+                        (Some(a_at), Some(b_at)) => b_at.cmp(&a_at),
+                    }
+                })
         });
-        peers.into_iter().take(n).map(|(k, _, _)| k).collect()
+        peers.into_iter().take(n).map(|(k, ..)| k).collect()
     }
 
     /// A new stack is installed: queues every known address again, so a peer
@@ -870,6 +892,19 @@ impl Actor {
             };
             p.close_reason = Some(DisconnectReason::Blocked(BlockReason::PerIpLimit));
             self.emit_blocked(addr, BlockReason::PerIpLimit);
+            self.close_peer(key);
+            return ConnectOutcome::Dropped;
+        }
+        // The policy in effect when the handshake ends, not the one it
+        // started under: a connection begun before a change of
+        // `encryption` that the new policy refuses is closed. Refused, it
+        // never was connected: its end is reported as a failed attempt.
+        if refused_by(self.shared.connection_settings().encryption, encrypted) {
+            let Some(p) = self.peers.get_mut(&key) else {
+                return ConnectOutcome::Dropped;
+            };
+            debug!(%addr, encrypted, "encryption policy changed during the handshake; closing");
+            p.close_reason = Some(DisconnectReason::SettingsChanged);
             self.close_peer(key);
             return ConnectOutcome::Dropped;
         }
