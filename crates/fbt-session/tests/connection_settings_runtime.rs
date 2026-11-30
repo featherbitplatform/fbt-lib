@@ -311,8 +311,12 @@ async fn turning_pex_off_stops_peer_exchange() {
 
 /// 50 alternating `add_torrent` and `set_connection_settings` calls from two
 /// tasks finish without error inside 20 s (a torrent added while a change is
-/// in progress sees the new value).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// in progress sees the new value). Thirty-two worker threads, not four: a
+/// change that holds the connection lock across an await blocks every actor
+/// thread on it (25 torrents, one actor each), and the main task needs a
+/// free thread to drive the 20 s timeout — otherwise the bound cannot fire
+/// and the test hangs instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 32)]
 async fn connection_settings_changed_while_torrents_are_added() {
     let session = Session::new(settings()).await.unwrap();
     let task_a = async {
