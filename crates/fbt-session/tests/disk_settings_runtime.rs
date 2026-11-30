@@ -442,13 +442,18 @@ async fn allocation_applies_to_torrents_added_after_the_change() {
     // A blocker torrent occupies the only check slot: its storage blocks
     // every read until the test releases it.
     let (m_blocker, _pb) = make_torrent(&[("a", size as usize)], piece_len as u32);
-    let blocker_storage = Arc::new(BlockingReadStorage::new(size as u64));
+    let blocker_storage = Arc::new(BlockingReadStorage::new(size));
     let blocker_dir = tempfile::tempdir().unwrap();
     let mut p_blocker = AddTorrent::new(m_blocker, blocker_dir.path().to_path_buf());
     p_blocker.storage = Some(blocker_storage.clone());
     let h_blocker = session.add_torrent(p_blocker).await.unwrap();
     assert!(
-        wait_state(&h_blocker, |s| matches!(s, TorrentState::CheckingFiles { .. }), T).await,
+        wait_state(
+            &h_blocker,
+            |s| matches!(s, TorrentState::CheckingFiles { .. }),
+            T
+        )
+        .await,
         "never checking"
     );
 
@@ -605,11 +610,7 @@ async fn an_allocation_that_failed_is_retried_on_resume() {
         wait_state(&h, |s| *s == TorrentState::Error, T).await,
         "never Error"
     );
-    assert_eq!(
-        storage.calls(),
-        1,
-        "the first allocation was attempted"
-    );
+    assert_eq!(storage.calls(), 1, "the first allocation was attempted");
     h.resume().await.unwrap();
     assert!(
         wait_state(&h, |s| *s == TorrentState::Downloading, T).await,

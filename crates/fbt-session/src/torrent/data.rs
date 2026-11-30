@@ -144,7 +144,11 @@ impl Actor {
     pub(super) fn on_job(&mut self, job: Job) {
         match job {
             Job::CheckSlot { seq, permit } => self.on_check_slot(seq, permit),
-            Job::Checked { generation, result, allocated } => {
+            Job::Checked {
+                generation,
+                result,
+                allocated,
+            } => {
                 if generation != self.generation {
                     return;
                 }

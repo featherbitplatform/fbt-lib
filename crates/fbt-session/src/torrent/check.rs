@@ -240,7 +240,11 @@ impl Actor {
                     ControlFlow::Continue(())
                 }
             });
-            Job::Checked { generation, result, allocated }
+            Job::Checked {
+                generation,
+                result,
+                allocated,
+            }
         });
     }
 
