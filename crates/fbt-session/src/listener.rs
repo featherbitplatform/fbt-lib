@@ -123,24 +123,42 @@ impl ListenerState {
     /// Makes the pending-handshake semaphore follow the global limit:
     /// permits are added when it rises, and forgotten when it falls (the
     /// ones held by in-flight handshakes are forgotten as they come back).
-    /// Never blocks.
+    /// Never blocks. Invariant: `installed - debt` is the limit, so a
+    /// change back to `installed` (a raise while permits are still owed)
+    /// clears the debt.
     pub(crate) fn set_pending_limit(&self, limit: usize) {
         let permits = limit.clamp(1, Semaphore::MAX_PERMITS);
         let mut limit = self
             .pending_limit
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if permits == limit.installed {
-            return;
-        }
         if permits > limit.installed {
             self.pending.add_permits(permits - limit.installed);
             limit.installed = permits;
             limit.debt = 0;
         } else {
+            // Equal to `installed` forgets nothing and sets the debt to 0.
             let reduced = self.pending.forget_permits(limit.installed - permits);
             limit.debt = (limit.installed - permits) - reduced;
             limit.installed -= reduced;
+        }
+    }
+
+    /// Returns a pending-handshake permit: forgotten while permits are owed
+    /// to a lowered limit, released otherwise. The bookkeeping is read and
+    /// the permit is spent under the same lock, so no accept can take a
+    /// permit between the two.
+    fn give_back(&self, permit: OwnedSemaphorePermit) {
+        let mut limit = self
+            .pending_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if limit.debt > 0 {
+            limit.debt -= 1;
+            limit.installed = limit.installed.saturating_sub(1);
+            permit.forget();
+        } else {
+            drop(permit);
         }
     }
 
@@ -165,6 +183,7 @@ impl ListenerState {
             let mut map = self.per_ip.lock().unwrap_or_else(PoisonError::into_inner);
             let n = map.entry(ip).or_insert(0);
             if *n >= MAX_PENDING_PER_IP {
+                self.give_back(permit);
                 return None;
             }
             *n += 1;
@@ -199,28 +218,10 @@ impl Drop for PendingHandshake {
             }
         }
         drop(map);
-        let Some(permit) = self._permit.take() else {
-            return;
-        };
-        // The bookkeeping is read and the permit is spent under the same
-        // lock, so no accept can take a permit between the two.
-        let mut limit = self
-            .state
-            .pending_limit
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if limit.debt > 0 {
-            // A permit forgotten when the limit was lowered: the handshake
-            // that came back is forgotten too, so the total stays at the
-            // new limit. The permit is forgotten, not released: an accept
-            // in between could not take it.
-            limit.debt -= 1;
-            limit.installed = limit.installed.saturating_sub(1);
-            drop(limit);
-            permit.forget();
-        } else {
-            drop(limit);
-            drop(permit);
+        // A permit owed to a lowered limit is forgotten, so the total
+        // stays at the new limit; otherwise it is released.
+        if let Some(permit) = self._permit.take() {
+            self.state.give_back(permit);
         }
     }
 }
@@ -455,6 +456,65 @@ mod tests {
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().expect("address")
+    }
+
+    /// Admits `n` handshakes, each from its own IP (the per-IP cap stays
+    /// out of the way).
+    fn admit_n(state: &Arc<ListenerState>, n: usize) -> Vec<PendingHandshake> {
+        (0..n)
+            .map(|i| {
+                state
+                    .admit(sa(&format!("10.1.{}.{}:1000", i / 250, i % 250 + 1)))
+                    .expect("admitted")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pending_limit_lowered_then_raised_back_owes_nothing() {
+        let state = Arc::new(ListenerState::new(4));
+        let held = admit_n(&state, 4);
+        state.set_pending_limit(1);
+        state.set_pending_limit(4);
+        drop(held);
+        assert_eq!(state.pending.available_permits(), 4);
+    }
+
+    #[test]
+    fn pending_limit_lowered_forgets_permits_as_they_come_back() {
+        let state = Arc::new(ListenerState::new(4));
+        let held = admit_n(&state, 4);
+        state.set_pending_limit(1);
+        assert_eq!(state.pending.available_permits(), 0);
+        drop(held);
+        assert_eq!(state.pending.available_permits(), 1);
+    }
+
+    #[test]
+    fn pending_limit_lowered_twice_ends_at_the_last_limit() {
+        let state = Arc::new(ListenerState::new(8));
+        let held = admit_n(&state, 8);
+        state.set_pending_limit(4);
+        state.set_pending_limit(2);
+        drop(held);
+        assert_eq!(state.pending.available_permits(), 2);
+        // Lowered again with nothing in flight: forgotten at once.
+        state.set_pending_limit(1);
+        assert_eq!(state.pending.available_permits(), 1);
+    }
+
+    #[test]
+    fn pending_limit_raised_while_a_debt_is_partly_paid() {
+        let state = Arc::new(ListenerState::new(4));
+        let mut held = admit_n(&state, 4);
+        state.set_pending_limit(1);
+        // Two come back and are forgotten: one permit still owed.
+        held.truncate(2);
+        assert_eq!(state.pending.available_permits(), 0);
+        state.set_pending_limit(3);
+        assert_eq!(state.pending.available_permits(), 1);
+        drop(held);
+        assert_eq!(state.pending.available_permits(), 3);
     }
 
     #[test]
