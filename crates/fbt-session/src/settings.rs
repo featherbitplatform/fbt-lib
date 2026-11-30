@@ -177,7 +177,10 @@ pub struct Settings {
     /// routable address first. An IPv6 address binds
     /// IPv6-only, so `0.0.0.0:p` and `[::]:p` can share a port. An address
     /// that cannot be bound is skipped and reported by
-    /// [`Session::listen_errors`](crate::Session::listen_errors).
+    /// [`Session::listen_errors`](crate::Session::listen_errors). Changed at
+    /// runtime through [`NetworkSettings::listen_addrs`] with
+    /// [`Session::set_network_settings`](crate::Session::set_network_settings),
+    /// which refuses a new list unless every address of it binds.
     pub listen_addrs: Vec<SocketAddr>,
     /// Connected peers per torrent. Changed at runtime with
     /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
@@ -666,17 +669,7 @@ impl Settings {
                 self.max_active_checks
             ));
         }
-        if self.listen_addrs.is_empty() {
-            return Err("listen_addrs must not be empty".to_owned());
-        }
-        let addrs = &self.listen_addrs;
-        if let Some(dup) = addrs
-            .iter()
-            .enumerate()
-            .find_map(|(i, a)| addrs.iter().take(i).any(|b| b == a).then_some(a))
-        {
-            return Err(format!("listen_addrs has {dup} twice"));
-        }
+        check_listen_addrs(&self.listen_addrs)?;
         if self.max_peers_per_ip == 0 {
             return Err("max_peers_per_ip must be greater than zero".to_owned());
         }
@@ -736,10 +729,10 @@ impl Settings {
         self.pex_enabled = c.pex_enabled;
     }
 
-    /// The runtime network settings this session starts with: the proxy and
-    /// the proxy-related switches (`dht_enabled`, `enable_lsd`,
-    /// `enable_upnp`, `enable_natpmp`, `enable_incoming_tcp`,
-    /// `enable_incoming_utp`, `enable_outgoing_utp`). The inverse of
+    /// The runtime network settings this session starts with: the proxy, the
+    /// proxy-related switches (`dht_enabled`, `enable_lsd`, `enable_upnp`,
+    /// `enable_natpmp`, `enable_incoming_tcp`, `enable_incoming_utp`,
+    /// `enable_outgoing_utp`) and `listen_addrs`. The inverse of
     /// [`set_network`](Self::set_network); what
     /// [`Session::network_settings`](crate::Session::network_settings)
     /// reports. The session runs [`NetworkSettings::effective`] of it, which
@@ -755,6 +748,7 @@ impl Settings {
             enable_incoming_tcp: self.enable_incoming_tcp,
             enable_incoming_utp: self.enable_incoming_utp,
             enable_outgoing_utp: self.enable_outgoing_utp,
+            listen_addrs: self.listen_addrs.clone(),
         }
     }
 
@@ -769,6 +763,7 @@ impl Settings {
         self.enable_incoming_tcp = net.enable_incoming_tcp;
         self.enable_incoming_utp = net.enable_incoming_utp;
         self.enable_outgoing_utp = net.enable_outgoing_utp;
+        self.listen_addrs = net.listen_addrs;
     }
 
     /// The network settings' [`proxy_bypasses`](NetworkSettings::proxy_bypasses),
@@ -891,7 +886,8 @@ impl Default for Settings {
 /// goes through it ([`Settings::dht_enabled`], [`Settings::enable_lsd`],
 /// [`Settings::enable_upnp`], [`Settings::enable_natpmp`],
 /// [`Settings::enable_incoming_tcp`], [`Settings::enable_incoming_utp`],
-/// [`Settings::enable_outgoing_utp`]).
+/// [`Settings::enable_outgoing_utp`]), and the listen addresses
+/// ([`Settings::listen_addrs`]).
 ///
 /// A value is stored exactly as set and run through
 /// [`effective`](Self::effective), which applies the proxy's own rules (an
@@ -902,8 +898,10 @@ impl Default for Settings {
 /// effective value says.
 ///
 /// [`Session::set_network_settings`](crate::Session::set_network_settings)
-/// applies a value at once, rebuilding the session's network stack: listeners
-/// and UDP sockets are rebound on the same ports, and with a different
+/// applies a value at once, rebuilding the session's network stack: the
+/// listeners and UDP sockets are rebound on the same ports, or, with a
+/// different [`listen_addrs`](Self::listen_addrs), on the new addresses,
+/// bound before the old ones close; with a different
 /// [`proxy`](Self::proxy) every peer connection, web seed request and tracker
 /// request of the old stack is closed with
 /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged).
@@ -932,6 +930,16 @@ pub struct NetworkSettings {
     pub enable_incoming_utp: bool,
     /// Dial peers over uTP, as [`Settings::enable_outgoing_utp`].
     pub enable_outgoing_utp: bool,
+    /// The addresses to listen on, as [`Settings::listen_addrs`] (not empty,
+    /// no address twice). A port of 0 picks a free port; the value is kept
+    /// as asked for, so a port of 0 stays 0 here and an unchanged list is
+    /// not rebound ([`Session::local_addrs`](crate::Session::local_addrs)
+    /// has the ports bound). A new list is bound in full before the change
+    /// applies, or the change fails with
+    /// [`SessionError::Bind`](crate::SessionError::Bind) and nothing
+    /// changes; see
+    /// [`Session::set_network_settings`](crate::Session::set_network_settings).
+    pub listen_addrs: Vec<SocketAddr>,
 }
 
 impl NetworkSettings {
@@ -1016,6 +1024,24 @@ impl NetworkSettings {
         }
         out
     }
+}
+
+/// The rules for `listen_addrs`, the same at the start ([`Settings::validate`])
+/// and on a runtime change (which validates the [`Settings`] the change
+/// would leave, [`NetworkSettings::listen_addrs`] written back): not empty,
+/// and no address twice.
+fn check_listen_addrs(addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("listen_addrs must not be empty".to_owned());
+    }
+    if let Some(dup) = addrs
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| addrs.iter().take(i).any(|b| b == a).then_some(a))
+    {
+        return Err(format!("listen_addrs has {dup} twice"));
+    }
+    Ok(())
 }
 
 impl Default for NetworkSettings {

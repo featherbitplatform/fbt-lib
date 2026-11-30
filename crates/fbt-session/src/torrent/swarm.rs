@@ -715,16 +715,20 @@ impl Actor {
     /// [`DisconnectReason::NetworkChanged`]. With `close_tcp` (the proxy
     /// changed) that is every connection; otherwise only the ones still
     /// being established, whose dial or handshake the new stack must not
-    /// finish. Web seed requests of older generations are cancelled too (a
-    /// newer one re-fetches what they held). The actors of the closed peers
-    /// report their end; their addresses stay dialable on the new stack.
+    /// finish, plus every uTP connection: every rebuild replaces the UDP
+    /// socket it runs over, so it cannot outlive the change (see
+    /// [`on_disconnected`](Self::on_disconnected) for the one whose socket
+    /// went first). Web seed requests of older generations are cancelled
+    /// too (a newer one re-fetches what they held). The actors of the closed
+    /// peers report their end; their addresses stay dialable on the new
+    /// stack.
     pub(super) fn on_network_changed(&mut self, generation: u64, close_tcp: bool) {
         let keys: Vec<PeerKey> = self
             .peers
             .iter()
             .filter(|(_, p)| p.tx.is_some())
             .filter(|(_, p)| p.net_generation < generation)
-            .filter(|(_, p)| close_tcp || !p.connected)
+            .filter(|(_, p)| close_tcp || !p.connected || p.transport == Transport::Utp)
             .map(|(k, _)| *k)
             .collect();
         for key in keys {
@@ -976,8 +980,18 @@ impl Actor {
     ) -> Option<(Peer, DisconnectReason)> {
         let mut p = self.peers.remove(&key)?;
         self.on_peer_set_changed();
+        // A uTP connection of a stack that has been replaced since (the
+        // session installs the next stack's generation before it shuts the
+        // old one's UDP socket down) ended because of the change: its socket
+        // went away, usually before `on_network_changed` reached it, and the
+        // actor reports an I/O error. It is reported as the change, like the
+        // connections the change closes itself.
+        let replaced = p.transport == Transport::Utp
+            && p.net_generation < self.shared.net().generation
+            && reason != DisconnectReason::Shutdown;
         let reason = match p.close_reason.take() {
             Some(ours) if reason == DisconnectReason::Shutdown => ours,
+            _ if replaced => DisconnectReason::NetworkChanged,
             _ => reason,
         };
         if p.connecting {
