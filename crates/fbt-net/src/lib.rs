@@ -1,6 +1,7 @@
 //! fbt-net: the shared UDP socket, local service discovery, port mapping
 //! (UPnP IGD, PCP and NAT-PMP), proxy clients (SOCKS5, HTTP CONNECT), the IP
-//! filter and address classification.
+//! filter, address classification and the one outgoing TCP dial
+//! ([`tcp::connect`]), which can bind to local addresses.
 //!
 //! Everything here receives bytes from untrusted hosts: no panics, no
 //! unbounded allocation.
@@ -24,6 +25,7 @@ pub mod lsd;
 pub mod natpmp;
 pub mod portmap;
 pub mod proxy;
+pub mod tcp;
 pub mod upnp;
 
 pub use natpmp::{MapMethod, MapProtocol};

@@ -5,8 +5,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use fbt_session::{
-    ChokingAlgorithm, EncryptionPolicy, MixedMode, MoveMode, PeerClassLimits, Priority, ProxyKind,
-    RateLimit, ReadAhead, RemoveMode, SeedChokingAlgorithm, Settings,
+    AllocationMode, ChokingAlgorithm, EncryptionPolicy, MixedMode, MoveMode, PeerClassLimits,
+    Priority, ProxyKind, RateLimit, ReadAhead, RemoveMode, SeedChokingAlgorithm, Settings,
 };
 
 fn changed() -> Settings {
@@ -74,6 +74,8 @@ fn changed() -> Settings {
     s.disk_threads = 3;
     s.max_active_checks = 2;
     s.cache_size = 1 << 20;
+    s.allocation = AllocationMode::Full;
+    s.recheck_on_completion = true;
     s.cache_expiry = Duration::from_secs(31);
     let mut rl = RateLimit::default();
     rl.download = 100;
@@ -193,4 +195,21 @@ fn read_ahead_and_priority_round_trip() {
         let back: MoveMode = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(m, back);
     }
+}
+
+/// `bind` is additive: a 0.13 payload without it, for the settings or the
+/// network settings, deserialises to `None` (unbound, as before), and a value
+/// with it round-trips.
+#[test]
+fn a_payload_without_bind_is_unbound() {
+    let s: Settings = serde_json::from_str(r#"{"num_want": 9}"#).unwrap();
+    assert_eq!(s.bind, None);
+    let n: fbt_session::NetworkSettings =
+        serde_json::from_str(r#"{"dht_enabled": false}"#).unwrap();
+    assert_eq!(n.bind, None);
+    let mut n = n;
+    n.bind = Some(vec![std::net::IpAddr::from([10, 0, 0, 2])]);
+    let back: fbt_session::NetworkSettings =
+        serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+    assert_eq!(back.bind, n.bind);
 }

@@ -254,24 +254,38 @@ pub async fn connect_tcp(
     target: ProxyTarget,
     timeout: Duration,
 ) -> Result<TcpStream, ProxyError> {
+    connect_tcp_from(cfg, target, timeout, None).await
+}
+
+/// [`connect_tcp`] from local addresses: with `bind` set, the TCP connection
+/// this makes (to the proxy, or to `target` with [`ProxyKind::None`]) leaves
+/// from the address of `bind` of the destination's family, as
+/// [`crate::tcp::connect`] does; a destination whose family has none is not
+/// dialled. `None` is [`connect_tcp`].
+pub async fn connect_tcp_from(
+    cfg: &ProxyConfig,
+    target: ProxyTarget,
+    timeout: Duration,
+    bind: Option<&[IpAddr]>,
+) -> Result<TcpStream, ProxyError> {
     let deadline = deadline_in(timeout);
     match cfg.kind {
         ProxyKind::None => {
             let target = prepare_target(cfg, target).await?;
-            match within(deadline, dial_direct(target)).await {
+            match within(deadline, dial_direct(target, bind)).await {
                 Some(r) => r,
                 None => Err(ProxyError::Timeout),
             }
         }
         ProxyKind::Socks5 => {
             let target = prepare_target_within(cfg, target, deadline).await?;
-            let mut s = dial_proxy(cfg, deadline).await?;
+            let mut s = dial_proxy(cfg, deadline, bind).await?;
             handshake(deadline, socks5_connect(&mut s, cfg, &target)).await?;
             Ok(s)
         }
         ProxyKind::Http => {
             let target = prepare_target_within(cfg, target, deadline).await?;
-            let mut s = dial_proxy(cfg, deadline).await?;
+            let mut s = dial_proxy(cfg, deadline, bind).await?;
             handshake(deadline, http::connect(&mut s, cfg, &target)).await?;
             Ok(s)
         }
@@ -290,16 +304,28 @@ async fn socks5_connect(
         .map(|_| ())
 }
 
-/// Dials `target` directly, recording what leaves the host.
-async fn dial_direct(target: ProxyTarget) -> Result<TcpStream, ProxyError> {
+/// Dials `target` directly from `bind`'s address of its family, recording
+/// what leaves the host. A name is resolved here and its addresses dialled
+/// one after the other, the first to connect winning; each dial records its
+/// connect, so the address a name went to is visible too.
+async fn dial_direct(
+    target: ProxyTarget,
+    bind: Option<&[IpAddr]>,
+) -> Result<TcpStream, ProxyError> {
     Ok(match target {
-        ProxyTarget::Addr(a) => {
-            audit::record(audit::Outbound::TcpConnect(a));
-            TcpStream::connect(a).await?
-        }
+        ProxyTarget::Addr(a) => crate::tcp::connect(a, bind).await?,
         ProxyTarget::Host(h, p) => {
             audit::record(audit::Outbound::Lookup(h.clone()));
-            TcpStream::connect((h.as_str(), p)).await?
+            let addrs = tokio::net::lookup_host((h.as_str(), p)).await?;
+            let mut last =
+                io::Error::new(io::ErrorKind::NotFound, "target host name did not resolve");
+            for a in addrs {
+                match crate::tcp::connect(a, bind).await {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last = e,
+                }
+            }
+            return Err(ProxyError::Io(last));
         }
     })
 }
@@ -314,11 +340,22 @@ async fn dial_direct(target: ProxyTarget) -> Result<TcpStream, ProxyError> {
 /// reported as it is, and only an unfinished exchange costs
 /// [`ProxyError::Timeout`].
 pub async fn probe(cfg: &ProxyConfig, timeout: Duration) -> Result<(), ProxyError> {
+    probe_from(cfg, timeout, None).await
+}
+
+/// [`probe`] from local addresses: with `bind` set, the dial to the proxy
+/// leaves from the address of `bind` of the proxy's family, as
+/// [`crate::tcp::connect`] does. `None` is [`probe`].
+pub async fn probe_from(
+    cfg: &ProxyConfig,
+    timeout: Duration,
+    bind: Option<&[IpAddr]>,
+) -> Result<(), ProxyError> {
     if cfg.kind == ProxyKind::None {
         return Ok(());
     }
     let deadline = deadline_in(timeout);
-    let mut s = dial_proxy(cfg, deadline).await?;
+    let mut s = dial_proxy(cfg, deadline, bind).await?;
     if cfg.kind == ProxyKind::Socks5 {
         handshake(deadline, socks5::negotiate(&mut s, cfg)).await?;
     }
@@ -450,7 +487,14 @@ fn is_host_byte(b: u8) -> bool {
 /// (see [`dial`]), so a first address that is dead or refuses slowly (a
 /// Windows `localhost` resolving to `::1` before an IPv4-only proxy, for one)
 /// does not spend the whole deadline before the next one is tried.
-async fn dial_proxy(cfg: &ProxyConfig, deadline: Instant) -> Result<TcpStream, ProxyError> {
+///
+/// With `bind` set every dial leaves from its address of the proxy address's
+/// family (see [`crate::tcp::connect`]).
+async fn dial_proxy(
+    cfg: &ProxyConfig,
+    deadline: Instant,
+    bind: Option<&[IpAddr]>,
+) -> Result<TcpStream, ProxyError> {
     cfg.validate()
         .map_err(|_| ProxyError::Protocol("invalid proxy configuration"))?;
     let bare = cfg
@@ -461,10 +505,9 @@ async fn dial_proxy(cfg: &ProxyConfig, deadline: Instant) -> Result<TcpStream, P
     match bare.parse::<IpAddr>() {
         Ok(ip) => {
             // An IP literal: a single dial to the address it names, recorded
-            // as the connect it is.
+            // as the connect it is (by the helper).
             let addr = SocketAddr::new(ip, cfg.port);
-            audit::record(audit::Outbound::TcpConnect(addr));
-            match within(deadline, TcpStream::connect(addr)).await {
+            match within(deadline, crate::tcp::connect(addr, bind)).await {
                 Some(Ok(s)) => Ok(s),
                 Some(Err(e)) => Err(ProxyError::Unreachable(e)),
                 None => Err(unreachable_timeout("connecting to the proxy timed out")),
@@ -483,7 +526,7 @@ async fn dial_proxy(cfg: &ProxyConfig, deadline: Instant) -> Result<TcpStream, P
                     ));
                 }
             };
-            dial_resolved(&addrs, deadline).await
+            dial_resolved(&addrs, deadline, bind).await
         }
     }
 }
@@ -491,8 +534,12 @@ async fn dial_proxy(cfg: &ProxyConfig, deadline: Instant) -> Result<TcpStream, P
 /// Dials the addresses a proxy name resolved to, within `deadline`: the last
 /// failure is [`ProxyError::Unreachable`], keeping its cause (an empty
 /// resolution is a `NotFound`), and running out of time is the dial timeout.
-async fn dial_resolved(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream, ProxyError> {
-    match within(deadline, dial::dial_addrs(addrs)).await {
+async fn dial_resolved(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    bind: Option<&[IpAddr]>,
+) -> Result<TcpStream, ProxyError> {
+    match within(deadline, dial::dial_addrs(addrs, bind)).await {
         Some(Ok(s)) => Ok(s),
         Some(Err(e)) => Err(ProxyError::Unreachable(e)),
         None => Err(unreachable_timeout("connecting to the proxy timed out")),
@@ -537,11 +584,23 @@ impl Socks5Udp {
 /// exchange after the proxy accepted the connection did not finish in the time
 /// left.
 pub async fn udp_associate(cfg: &ProxyConfig, timeout: Duration) -> Result<Socks5Udp, ProxyError> {
+    udp_associate_from(cfg, timeout, None).await
+}
+
+/// [`udp_associate`] from local addresses: with `bind` set, the control
+/// connection to the proxy leaves from the address of `bind` of the proxy's
+/// family, as [`crate::tcp::connect`] does. The UDP socket that then talks to
+/// the relay is the caller's to bind. `None` is [`udp_associate`].
+pub async fn udp_associate_from(
+    cfg: &ProxyConfig,
+    timeout: Duration,
+    bind: Option<&[IpAddr]>,
+) -> Result<Socks5Udp, ProxyError> {
     if cfg.kind != ProxyKind::Socks5 {
         return Err(ProxyError::Unsupported);
     }
     let deadline = deadline_in(timeout);
-    let mut control = dial_proxy(cfg, deadline).await?;
+    let mut control = dial_proxy(cfg, deadline, bind).await?;
     let bnd = match within(deadline, associate_request(&mut control, cfg)).await {
         Some(r) => r?,
         None => return Err(ProxyError::Timeout),
@@ -632,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_resolution_is_unreachable_not_found() {
         let deadline = deadline_in(Duration::from_secs(5));
-        match dial_resolved(&[], deadline).await {
+        match dial_resolved(&[], deadline, None).await {
             Err(ProxyError::Unreachable(e)) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
             other => panic!("expected Unreachable/NotFound, got {other:?}"),
         }

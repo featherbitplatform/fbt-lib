@@ -15,6 +15,7 @@ use super::layers;
 use super::peer::Peer;
 use crate::picker::{PeerKey, PiecePicker};
 use crate::resume::stamps_match;
+use crate::settings::AllocationMode;
 use crate::storage::check_pieces;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::debug;
@@ -188,6 +189,11 @@ impl Actor {
         let storage = Arc::clone(storage);
         let meta = Arc::clone(&l.meta);
         let wanted = Arc::clone(&l.wanted);
+        let allocation = self.allocation;
+        // Allocation happens only on the first check job of this session;
+        // the flag is set by the job's result, once allocation has
+        // finished.
+        let first_check = !self.allocation_done;
         let layout = l.layout;
         let done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -204,7 +210,27 @@ impl Actor {
                 return Job::Checked {
                     generation,
                     result: Err(e),
+                    allocated: false,
                 };
+            }
+            // A `Full` torrent reserves every wanted file before any piece
+            // is read: a full disk fails here with the OS message, as a
+            // failed write does. Allocation is reported done only when it
+            // returned Ok with the cancel flag not set: a cancelled or
+            // failed allocation is left for the next check.
+            let mut allocated = false;
+            if first_check && allocation == AllocationMode::Full {
+                match wanted.allocate(&*storage, &cancel) {
+                    Ok(()) if !cancel.load(Ordering::Relaxed) => allocated = true,
+                    Ok(()) => {}
+                    Err(e) => {
+                        return Job::Checked {
+                            generation,
+                            result: Err(e),
+                            allocated: false,
+                        };
+                    }
+                }
             }
             let result = check_pieces(&*storage, &layout, &meta, |i| {
                 done.store(i.saturating_add(1), Ordering::Relaxed);
@@ -214,7 +240,11 @@ impl Actor {
                     ControlFlow::Continue(())
                 }
             });
-            Job::Checked { generation, result }
+            Job::Checked {
+                generation,
+                result,
+                allocated,
+            }
         });
     }
 
@@ -262,11 +292,15 @@ impl Actor {
                 add_availability(&mut picker, &self.peers, self.generation);
                 // Finishing during this session is what `TorrentFinished`
                 // reports; a finish under way before the check (its final
-                // flush not back yet) completes after it.
+                // flush not back yet) completes after it. A completion
+                // check is one such finish; it re-arms the finish below.
+                let was_after_check = std::mem::take(&mut self.finish_after_check);
                 let finishing = std::mem::take(&mut self.finish_pending)
-                    | std::mem::take(&mut self.finish_flush);
+                    | std::mem::take(&mut self.finish_flush)
+                    | was_after_check;
                 self.finished_emitted = picker.is_finished();
                 self.finish_pending = finishing && picker.is_finished();
+                self.completion_checked = picker.is_finished() && was_after_check;
                 l.picker = Some(picker);
                 // Web seeds not retired are `HaveAll` peers of it.
                 self.count_web_seeds();

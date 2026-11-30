@@ -1,18 +1,21 @@
 //! Per-file in-order download, switchable at runtime
-//! (`TorrentHandle::set_file_in_order`): one file's pieces complete in
-//! index order while the torrent's other pieces keep downloading rarest
-//! first.
+//! (`TorrentHandle::set_file_in_order`): one file's pieces are picked in
+//! index order, ahead of the torrent's other pieces, which keep
+//! downloading rarest first.
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fbt_core::{InfoHashV1, InfoHashes};
+use bytes::Bytes;
+use fbt_core::{BLOCK_SIZE, BlockRef, InfoHashV1, InfoHashes};
 use fbt_metainfo::Magnet;
 use fbt_session::storage::{MemStorage, Storage};
-use fbt_session::{AddTorrent, Event, EventMask, Session, SessionError, Settings, TorrentState};
+use fbt_session::{AddTorrent, Session, SessionError, Settings, TorrentState};
+use fbt_wire::Message;
 use support::*;
 
 const T: Duration = Duration::from_secs(30);
@@ -68,72 +71,77 @@ async fn leech(m: &fbt_metainfo::Metainfo) -> (Session, fbt_session::TorrentHand
     session_with(settings(), m, storage, TorrentState::Downloading).await
 }
 
-/// A piece of file 1.
-fn is_f1(p: u32) -> bool {
-    (F1_FIRST..F1_FIRST + F1_N).contains(&p)
+/// The pieces in the order of their first request in `log`, each once.
+fn first_requested(log: &Mutex<Vec<BlockRef>>) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    log.lock()
+        .unwrap()
+        .iter()
+        .map(|b| b.piece)
+        .filter(|&p| seen.insert(p))
+        .collect()
 }
 
+/// In-order mode is a picking order: the picker hands out the in-order
+/// file's pieces lowest index first, ahead of every other piece of the same
+/// priority. It says nothing about the order in which pieces *complete*: a
+/// peer may answer requests in any order (ours reads pieces concurrently on
+/// the disk pool) and each complete piece is hashed in its own
+/// `spawn_blocking` job, so with a real seed under load piece 17 can pass
+/// its check before piece 16, and one piece can finish ten places late.
+/// So the test watches the requests, at a scripted seed that has every
+/// piece and answers in order.
+///
+/// The requests on the wire follow the picker only while no whole piece
+/// can be handed back: a peer connection returns the requests past its
+/// current pipeline depth to the torrent, and blocks handed out after them
+/// may go out first. With at most one piece's blocks outstanding
+/// (`max_outstanding_requests` = 4 blocks of 16 KiB), a block of a later
+/// piece is handed out only once every block of the earlier one was sent
+/// or is free to be picked again (and a free block of an earlier piece is
+/// picked first), so the order in which pieces are first requested is the
+/// picker's: file 1's 16 pieces in index order, then the others. Without
+/// in-order mode they would come in rarest-first (here random) order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn file_in_order_downloads_its_pieces_in_order() {
+async fn file_in_order_requests_its_pieces_in_order() {
     let (m, payload) = torrent();
-    let (seed, _sh) = seeder(&m, &payload).await;
-    let (leech, lh) = leech(&m).await;
-    let mut events = leech.subscribe(EventMask::PIECE | EventMask::STATUS);
-
-    // Before a piece of file 1 completes, file 1 downloads in order: its
-    // first completed piece is the first one, and the order has no
-    // inversion greater than the pipeline depth (blocks of a few pieces can
-    // cross in flight).
+    let mut st = settings();
+    st.max_outstanding_requests = PL / BLOCK_SIZE as usize;
+    let storage = Arc::new(MemStorage::new(m.total_len()));
+    let (leech, lh) = session_with(st, &m, storage, TorrentState::Downloading).await;
     let r = lh.set_file_in_order(1, true).await;
     assert!(r.is_ok(), "{r:?}");
-    lh.add_peer(seed.local_addr()).await.unwrap();
 
-    // With one seed and request pipelining a small bounded inversion is
-    // acceptable (the brief says so). The pipeline depth is bounded by
-    // max_outstanding_requests / blocks-per-piece; with 64 KiB pieces and
-    // 16 KiB blocks that is 4 blocks per piece, so at most a handful of
-    // pieces can be in flight at once.
-    let max_inversion = 8;
-    let end = tokio::time::Instant::now() + T;
-    let mut order: Vec<u32> = Vec::new();
-    let mut max_inv = 0usize;
-    while order.len() < F1_N as usize {
-        assert!(
-            tokio::time::Instant::now() < end,
-            "file 1 completed in time"
-        );
-        let Some(ev) = events.recv().await else {
-            continue;
-        };
-        if let Event::PieceFinished { torrent, piece } = &ev
-            && *torrent == lh.info_hashes()
-            && is_f1(*piece)
-        {
-            order.push(*piece);
-            let k = order.len();
-            for i in 0..k.saturating_sub(1) {
-                if order[i] > order[i + 1] {
-                    max_inv = max_inv.max((order[i] - order[i + 1]) as usize);
-                }
-            }
-        }
-    }
-    assert_eq!(
-        order.first(),
-        Some(&F1_FIRST),
-        "the first completed piece of file 1 is its first: {order:?}"
-    );
-    assert!(
-        max_inv <= max_inversion,
-        "no inversion greater than {max_inversion}: {order:?}"
-    );
+    let mut seed = ScriptedPeer::connect(leech.local_addr(), m.info_hashes.wire_hash()).await;
+    let bytes = (NPIECES as usize).div_ceil(8);
+    seed.send(Message::Bitfield(Bytes::from(vec![0xff; bytes])))
+        .await;
+    seed.send(Message::Unchoke).await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    let serve = tokio::spawn(async move { seed.serve_recording(&payload, PL as u32, log).await });
+
     assert!(
         wait_state(&lh, |s| *s == TorrentState::Seeding, T).await,
         "the leech finished"
     );
     let haves = lh.pieces().await.unwrap();
     assert_eq!(haves.count_ones(), NPIECES);
-    let _ = seed;
+
+    let order = first_requested(&requests);
+    assert_eq!(
+        order.len(),
+        NPIECES as usize,
+        "every piece requested: {order:?}"
+    );
+    let expected: Vec<u32> = (F1_FIRST..F1_FIRST + F1_N).collect();
+    assert_eq!(
+        order[..F1_N as usize],
+        expected[..],
+        "file 1's pieces are requested first, in index order: {order:?}"
+    );
+    serve.abort();
+    leech.shutdown().await;
 }
 
 #[tokio::test]

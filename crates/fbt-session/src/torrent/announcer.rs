@@ -368,6 +368,11 @@ fn start_scrape(
         }
         loop {
             tokio::select! {
+                // The change first: closing the old stack's client ends its
+                // requests in flight with an error at the same moment, which
+                // must not be reported as the tracker's failure.
+                biased;
+                _ = net_changed.changed() => return,
                 joined = set.join_next() => {
                     let Some(joined) = joined else { return };
                     let Ok((url, r)) = joined else { continue };
@@ -395,9 +400,6 @@ fn start_scrape(
                         }
                     }
                 }
-                // A change of stack abandons the scrape; the set aborts the
-                // requests still out.
-                _ = net_changed.changed() => return,
             }
         }
     }))
@@ -624,9 +626,14 @@ impl Task {
         tokio::pin!(walk);
         loop {
             tokio::select! {
-                // The walk goes first, so its first request is issued
-                // before a lifecycle change can abandon it.
+                // A change of stack goes first: closing the old stack's
+                // client ends the walk's request in flight with an error at
+                // the same moment, which must not be reported against the
+                // tracker. The walk then goes before the lifecycle signals,
+                // so its first request is issued before a lifecycle change
+                // can abandon it.
                 biased;
+                _ = net_changed.changed() => return Err(Interrupt::NetworkChanged),
                 w = &mut walk => {
                     if let Walk::Ok(resp, ..) = &w
                         && !resp.peers.is_empty()
@@ -657,7 +664,6 @@ impl Task {
                         ));
                     }
                 }
-                _ = net_changed.changed() => return Err(Interrupt::NetworkChanged),
             }
         }
     }
@@ -712,13 +718,13 @@ impl Task {
         let deadline = Instant::now() + STOPPED_TIMEOUT;
         loop {
             let joined = tokio::select! {
+                // The change first: closing the old stack's client ends the
+                // requests still out with an error at the same moment, and
+                // they go with the set (aborted), so none of them reports a
+                // failure or a timeout it did not have.
+                biased;
+                _ = net_changed.changed() => return,
                 joined = tokio::time::timeout_at(deadline, set.join_next()) => joined,
-                _ = net_changed.changed() => {
-                    // The stack changed: the requests still out go with the
-                    // set (aborted), so none of them reports a timeout it
-                    // did not have.
-                    return;
-                }
             };
             let Ok(Some(joined)) = joined else {
                 break;

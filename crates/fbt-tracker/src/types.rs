@@ -200,6 +200,16 @@ pub struct TrackerConfig {
     pub udp_max_retries: u32,
     /// Maximum accepted response body size.
     pub max_response_bytes: usize,
+    /// Local addresses the client's connections leave from (default `None`:
+    /// the OS picks). With `Some`, every HTTP(S) connection (announces,
+    /// scrapes, web seed fetches, and the dial to a proxy) is made from a TCP
+    /// socket bound to the address of the destination's family, and a UDP
+    /// tracker without a shared socket of its family is sent from a socket
+    /// bound to that address; a family with no address here is not dialled
+    /// and no socket is opened for it. Host names are still looked up with
+    /// the system resolver, which is not bound. A session sets this from its
+    /// `NetworkSettings::bind`, replacing whatever is here.
+    pub bind: Option<Vec<IpAddr>>,
 }
 
 impl Default for TrackerConfig {
@@ -210,6 +220,7 @@ impl Default for TrackerConfig {
             udp_base_timeout: Duration::from_secs(15),
             udp_max_retries: 2,
             max_response_bytes: 2 * 1024 * 1024,
+            bind: None,
         }
     }
 }

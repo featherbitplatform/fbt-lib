@@ -13,6 +13,7 @@ use tracing::debug;
 
 use super::actor::{Actor, Phase};
 use super::peer::Peer;
+use super::pex::PexPeer;
 use super::retries::AfterFailure;
 use crate::bans::BlockReason;
 use crate::event::{Event, PeerSource};
@@ -25,6 +26,8 @@ use crate::peer::transport::Transport;
 use crate::picker::PeerKey;
 use crate::session::{HolepunchCounters, dht_port_for, release, try_reserve};
 use crate::settings::EncryptionPolicy;
+use crate::status::TorrentState;
+use fbt_wire::UT_PEX;
 
 /// Which of two connections to the same peer id survives: when they differ
 /// in direction, the one initiated by the side with the lower peer id
@@ -54,6 +57,17 @@ pub(super) enum ConnectOutcome {
     Replaced,
     /// It was closed as a duplicate of an older connection.
     Dropped,
+}
+
+/// Whether `policy` refuses a connection that is (or is not) `encrypted`:
+/// `Forced` refuses plain text, `Disabled` refuses encryption, `Preferred`
+/// refuses nothing.
+pub(super) fn refused_by(policy: EncryptionPolicy, encrypted: bool) -> bool {
+    match policy {
+        EncryptionPolicy::Forced => !encrypted,
+        EncryptionPolicy::Disabled => encrypted,
+        EncryptionPolicy::Preferred => false,
+    }
 }
 
 /// What a bad-metadata ban applies to.
@@ -108,6 +122,8 @@ impl Actor {
             net_generation: stack.generation,
             net_changed: self.shared.net_changed(),
             proxy: stack.net.proxy.clone(),
+            bind: stack.net.bind.clone(),
+            life: self.shared.peer_life.clone(),
             health: Arc::clone(&self.shared.proxy_health),
         }
     }
@@ -123,7 +139,8 @@ impl Actor {
         ExtConfig {
             listen_port: stack.listen_port_for(addr),
             metadata_size: meta.and_then(|m| u32::try_from(m.raw_info().len()).ok()),
-            pex: self.shared.settings.pex_enabled && !meta.is_some_and(|m| m.info.private),
+            pex: self.shared.connection_settings().pex_enabled
+                && !meta.is_some_and(|m| m.info.private),
             // No DHT bit or `Port` for a private torrent (a magnet's
             // privacy is unknown until its metadata: it advertises both).
             dht_port: dht_port_for(&stack.dht_addrs, addr).filter(|_| !self.is_private()),
@@ -237,14 +254,14 @@ impl Actor {
     /// Takes a peer slot, a global one and a half-open one for an outgoing
     /// connection; false (nothing taken) when a limit is reached.
     fn reserve_dial(&self) -> bool {
-        let s = &self.shared.settings;
+        let s = self.shared.connection_settings();
         if self.peers.len() >= s.max_peers_per_torrent {
             return false;
         }
         if !try_reserve(&self.shared.global_peers, s.max_peers_global) {
             return false;
         }
-        if !try_reserve(&self.shared.half_open, s.max_half_open) {
+        if !try_reserve(&self.shared.half_open, self.shared.settings.max_half_open) {
             release(&self.shared.global_peers);
             return false;
         }
@@ -285,6 +302,9 @@ impl Actor {
         let num_pieces = ctx.have.len();
         let tx = spawn_outgoing(addr, ctx, self.mse_provide(&addr), transport, utp);
         let mut peer = Peer::new(addr, tx, self.generation, num_pieces, transport, source);
+        // Stacks start at generation 1: `on_disconnected` reads a uTP
+        // peer's generation to tell a replaced stack's connection.
+        debug_assert_ne!(net_generation, 0, "a dial stamped with no stack");
         peer.net_generation = net_generation;
         peer.outgoing = true;
         peer.connecting = true;
@@ -481,7 +501,7 @@ impl Actor {
     /// The MSE `crypto_provide` for dialling `addr`, `None` for a plain
     /// BitTorrent handshake.
     fn mse_provide(&self, addr: &SocketAddr) -> Option<CryptoMethods> {
-        match self.shared.settings.encryption {
+        match self.shared.connection_settings().encryption {
             EncryptionPolicy::Forced => Some(CryptoMethods::RC4),
             EncryptionPolicy::Preferred if !self.retries.is_plaintext_only(addr) => {
                 Some(CryptoMethods::RC4 | CryptoMethods::PLAINTEXT)
@@ -505,7 +525,7 @@ impl Actor {
             debug!(%addr, "incoming connection accepted on a replaced stack; dropping");
             return;
         }
-        let s = &self.shared.settings;
+        let s = self.shared.connection_settings();
         // While announced: through the check after a magnet's metadata too,
         // which keeps the peers it has (they catch up when it ends).
         if !self.running() || self.peers.len() >= s.max_peers_per_torrent {
@@ -549,6 +569,9 @@ impl Actor {
             transport,
             PeerSource::Incoming,
         );
+        // Stacks start at generation 1: `on_disconnected` reads a uTP
+        // peer's generation to tell a replaced stack's connection.
+        debug_assert_ne!(generation, 0, "a connection stamped with no stack");
         peer.net_generation = generation;
         peer.have_sent = Some(have);
         self.peers.insert(key, peer);
@@ -700,16 +723,20 @@ impl Actor {
     /// [`DisconnectReason::NetworkChanged`]. With `close_tcp` (the proxy
     /// changed) that is every connection; otherwise only the ones still
     /// being established, whose dial or handshake the new stack must not
-    /// finish. Web seed requests of older generations are cancelled too (a
-    /// newer one re-fetches what they held). The actors of the closed peers
-    /// report their end; their addresses stay dialable on the new stack.
+    /// finish, plus every uTP connection: every rebuild replaces the UDP
+    /// socket it runs over, so it cannot outlive the change (see
+    /// [`on_disconnected`](Self::on_disconnected) for the one whose socket
+    /// went first). Web seed requests of older generations are cancelled
+    /// too (a newer one re-fetches what they held). The actors of the closed
+    /// peers report their end; their addresses stay dialable on the new
+    /// stack.
     pub(super) fn on_network_changed(&mut self, generation: u64, close_tcp: bool) {
         let keys: Vec<PeerKey> = self
             .peers
             .iter()
             .filter(|(_, p)| p.tx.is_some())
             .filter(|(_, p)| p.net_generation < generation)
-            .filter(|(_, p)| close_tcp || !p.connected)
+            .filter(|(_, p)| close_tcp || !p.connected || p.transport == Transport::Utp)
             .map(|(k, _)| *k)
             .collect();
         for key in keys {
@@ -722,6 +749,112 @@ impl Actor {
             self.cancel_web_seeds();
             self.candidates.clear();
         }
+    }
+
+    /// The session's connection settings changed: closes the peers the
+    /// policy in effect now refuses (a plaintext peer under `Forced`, an
+    /// encrypted one under `Disabled`; `Preferred` closes nobody), then the
+    /// peers beyond the per-torrent and global limits, reported with
+    /// [`DisconnectReason::SettingsChanged`]. The actor acts on the value
+    /// in effect when the command is handled, not on a copy from when the
+    /// change was sent: a concurrent change may have applied since. `keep`
+    /// is the number of peers the session allows this torrent to keep
+    /// under the global limit. PEX needs no close: the runtime value is
+    /// read on the next tick, so sending stops at once and resumes at the
+    /// next PEX interval.
+    pub(super) fn on_connection_settings_changed(&mut self, keep: usize) {
+        let current = self.shared.connection_settings();
+        // The encryption policy in effect: every connected peer whose
+        // connection it refuses is closed. A connection still in its
+        // handshake is judged when the handshake ends (`on_connected`):
+        // whether it is encrypted is not known before.
+        let keys: Vec<PeerKey> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.connected && p.tx.is_some())
+            .filter(|(_, p)| refused_by(current.encryption, p.encrypted))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some(p) = self.peers.get_mut(&key) {
+                p.close_reason = Some(DisconnectReason::SettingsChanged);
+            }
+            self.close_peer(key);
+        }
+        if self.pex_active() {
+            // PEX runs: every peer that advertised `ut_pex` gets its PEX
+            // state back, and the next tick sends the message.
+            for p in self.peers.values_mut() {
+                if p.pex.is_none() && p.ext.as_deref().is_some_and(|e| e.id_of(UT_PEX).is_some()) {
+                    p.pex = Some(PexPeer::default());
+                }
+            }
+        }
+        let target = current.max_peers_per_torrent.min(keep);
+        // Every live entry counts, connecting peers included: a dial in
+        // flight is a peer the limit must hold, and closing it cancels the
+        // dial. A peer already closing (no sender) is on its way out and
+        // neither counts nor is picked.
+        let total = self.live_peers();
+        let excess = total.saturating_sub(target);
+        if excess > 0 {
+            for key in self.excess_peers(excess) {
+                if let Some(p) = self.peers.get_mut(&key) {
+                    p.close_reason = Some(DisconnectReason::SettingsChanged);
+                }
+                self.close_peer(key);
+            }
+        }
+    }
+
+    /// The peers that hold a slot and are not closing: connected ones and
+    /// connections still in their handshake (a dial in flight, an accepted
+    /// connection not caught up yet). What the session splits the global
+    /// limit by.
+    pub(super) fn live_peers(&self) -> usize {
+        self.peers.values().filter(|p| p.tx.is_some()).count()
+    }
+
+    /// The keys of the `n` peers to close, best first: a connecting peer
+    /// before any connected peer, then (while the torrent is still
+    /// downloading) a peer that is not a seed before a seed (the seed goes
+    /// last, so the only seed of a downloading torrent is never closed while
+    /// a non-seed could be closed); among equals, the one connected most
+    /// recently.
+    fn excess_peers(&self, n: usize) -> Vec<PeerKey> {
+        let downloading = matches!(
+            self.state(),
+            TorrentState::Downloading
+                | TorrentState::CheckingFiles { .. }
+                | TorrentState::DownloadingMetadata
+                | TorrentState::QueuedForChecking
+        );
+        let mut peers: Vec<(PeerKey, bool, bool, Option<Instant>)> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.tx.is_some())
+            .map(|(k, p)| (*k, p.connected, p.is_seed(), p.connected_at))
+            .collect();
+        peers.sort_by(|a, b| {
+            // A connecting peer is closed first, whatever it is.
+            a.1.cmp(&b.1)
+                .then_with(|| {
+                    let a_seed = downloading && a.2;
+                    let b_seed = downloading && b.2;
+                    a_seed.cmp(&b_seed)
+                })
+                .then_with(|| {
+                    // Among equals, the one connected most recently first; a
+                    // peer that never connected is the most recent of all.
+                    match (a.3, b.3) {
+                        (None, None) => std::cmp::Ordering::Equal,
+                        (None, Some(_)) => std::cmp::Ordering::Less,
+                        (Some(_), None) => std::cmp::Ordering::Greater,
+                        (Some(a_at), Some(b_at)) => b_at.cmp(&a_at),
+                    }
+                })
+        });
+        peers.into_iter().take(n).map(|(k, ..)| k).collect()
     }
 
     /// A new stack is installed: queues every known address again, so a peer
@@ -749,6 +882,16 @@ impl Actor {
         encrypted: bool,
         transport: Transport,
     ) -> ConnectOutcome {
+        // Closed while it was still in its handshake (as an excess peer of
+        // a lowered limit, a pause, ...): the peer task only sees the close
+        // once the handshake ends. It never was connected: no
+        // `PeerConnected`, no success for the retries, and its end is
+        // reported like an attempt that never connected with the reason it
+        // was closed for.
+        if self.peers.get(&key).is_some_and(|p| p.tx.is_none()) {
+            debug!(%addr, "handshake ended after the connection was closed; dropping");
+            return ConnectOutcome::Dropped;
+        }
         let duplicate = self
             .peers
             .iter()
@@ -771,6 +914,19 @@ impl Actor {
             };
             p.close_reason = Some(DisconnectReason::Blocked(BlockReason::PerIpLimit));
             self.emit_blocked(addr, BlockReason::PerIpLimit);
+            self.close_peer(key);
+            return ConnectOutcome::Dropped;
+        }
+        // The policy in effect when the handshake ends, not the one it
+        // started under: a connection begun before a change of
+        // `encryption` that the new policy refuses is closed. Refused, it
+        // never was connected: its end is reported as a failed attempt.
+        if refused_by(self.shared.connection_settings().encryption, encrypted) {
+            let Some(p) = self.peers.get_mut(&key) else {
+                return ConnectOutcome::Dropped;
+            };
+            debug!(%addr, encrypted, "encryption policy changed during the handshake; closing");
+            p.close_reason = Some(DisconnectReason::SettingsChanged);
             self.close_peer(key);
             return ConnectOutcome::Dropped;
         }
@@ -833,19 +989,35 @@ impl Actor {
     ) -> Option<(Peer, DisconnectReason)> {
         let mut p = self.peers.remove(&key)?;
         self.on_peer_set_changed();
+        // A uTP connection of a stack that has been replaced since (the
+        // session installs the next stack's generation before it shuts the
+        // old one's UDP socket down) ended because of the change: its socket
+        // went away, usually before `on_network_changed` reached it, and the
+        // actor reports an I/O error. It is reported as the change, like the
+        // connections the change closes itself.
+        // Every uTP peer is stamped where it is created (`spawn_dial`, the
+        // accept path), with a stack generation, which starts at 1.
+        debug_assert!(
+            p.transport != Transport::Utp || p.net_generation != 0 || cfg!(test),
+            "a uTP peer with no network generation"
+        );
+        let replaced = p.transport == Transport::Utp
+            && p.net_generation < self.shared.net().generation
+            && reason != DisconnectReason::Shutdown;
         let reason = match p.close_reason.take() {
             Some(ours) if reason == DisconnectReason::Shutdown => ours,
+            _ if replaced => DisconnectReason::NetworkChanged,
             _ => reason,
         };
         if p.connecting {
             release(&self.shared.half_open);
         }
         release(&self.shared.global_peers);
-        if reason == DisconnectReason::NetworkChanged {
-            // The stack changed under it: not a failure, and the address
-            // stays dialable (`on_network_ready` queues every known one
-            // again). A connected one is closed only for a proxy change
-            // (`close_tcp`), and is redialled the same way.
+        if reason == DisconnectReason::NetworkChanged || reason == DisconnectReason::SettingsChanged
+        {
+            // Not a failure: the address stays dialable. The connection was
+            // closed by the session, not by the peer, so no attempt is
+            // counted and the address is never forgotten here.
             if p.outgoing && !p.connected {
                 self.retries.clear_transport_failed(&p.addr);
             }
@@ -875,7 +1047,7 @@ impl Actor {
         } else if p.outgoing
             && !p.connected
             && matches!(reason, DisconnectReason::Encryption(_))
-            && self.shared.settings.encryption == EncryptionPolicy::Preferred
+            && self.shared.connection_settings().encryption == EncryptionPolicy::Preferred
             && self.retries.encryption_failed(p.addr)
         {
             // The first failed MSE handshake to this address: dial it again
@@ -1229,6 +1401,8 @@ pub(super) mod tests {
                 Transport::Utp,
                 crate::event::PeerSource::Tracker,
             );
+            // Dialled on the stack installed now, as `spawn_dial` stamps it.
+            p.net_generation = a.shared.net().generation;
             p.outgoing = true;
             p.holepunch = true;
             a.peers.insert(key, p);
@@ -1322,6 +1496,7 @@ pub(super) mod tests {
             Transport::Utp,
             crate::event::PeerSource::Tracker,
         );
+        p.net_generation = a.shared.net().generation;
         p.connected = true;
         p.reported = Some(c);
         a.peers.insert(live, p);
@@ -1335,6 +1510,7 @@ pub(super) mod tests {
             Transport::Utp,
             crate::event::PeerSource::Tracker,
         );
+        p.net_generation = a.shared.net().generation;
         p.outgoing = true;
         p.holepunch = true;
         a.peers.insert(attempt, p);
@@ -1356,6 +1532,7 @@ pub(super) mod tests {
             Transport::Utp,
             crate::event::PeerSource::Tracker,
         );
+        p.net_generation = a.shared.net().generation;
         p.outgoing = true;
         a.peers.insert(lone, p);
         a.on_peer_event(gone(lone, timeout.clone(), Some(Transport::Utp)));

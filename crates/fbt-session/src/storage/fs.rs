@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Maximum number of simultaneously open file handles.
@@ -599,6 +600,63 @@ fn create_parent(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Gives `file` the length `len`, from `old_len` to `len` only: blocks are
+/// reserved up front (Linux and Android), the file is extended (Windows,
+/// where the filesystem is not asked to mark it sparse), or the range is
+/// filled with zeros (everywhere else). Never over `[0, old_len)`.
+/// Returns whether the fill completed: `false` when the cancel flag was
+/// set, so the file may be short.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
+    let _ = old_len;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(false);
+    }
+    rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, len)
+        .map_err(io::Error::from)?;
+    Ok(true)
+}
+
+/// Windows: the file is extended and not marked sparse, which allocates
+/// the clusters.
+#[cfg(windows)]
+fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(false);
+    }
+    if old_len < len {
+        file.set_len(len)?;
+    }
+    Ok(true)
+}
+
+/// Every other platform: zeros in 1 MiB blocks over the range that did
+/// not exist yet.
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
+    zero_fill(file, old_len, len, cancel)
+}
+
+/// Writes zeros over `[old_len, len)`, one 1 MiB block at a time, giving
+/// up at the cancel flag: nothing more is written once it is set.
+/// Returns whether the fill completed: `false` when the cancel flag was
+/// set, so the file may be short.
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+fn zero_fill(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
+    const BLOCK: usize = 1024 * 1024;
+    let mut at = old_len;
+    let buf = vec![0u8; BLOCK];
+    while at < len {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = (len - at).min(BLOCK as u64) as usize;
+        write_all_at(file, &buf[..n], at)?;
+        at += n as u64;
+    }
+    Ok(true)
+}
+
 /// The ancestors of `path` strictly below `root`, deepest first.
 fn dirs_below<'a>(path: &'a Path, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
     path.ancestors()
@@ -892,6 +950,46 @@ impl Storage for FsStorage {
         Ok(())
     }
 
+    /// Every wanted file is given its full length on disk. Blocking: the
+    /// session calls it on the check thread, right after
+    /// [`set_file_priorities`](Self::set_file_priorities), so the storage
+    /// knows which files are skipped. Files that are already full length
+    /// are left alone. A torrent added from trusted resume data runs no
+    /// check, so no allocation happens on resume: the files keep the
+    /// length they were saved with. The check's cancel flag is checked
+    /// between files and between 1 MiB blocks, and the fill gives up at
+    /// it the way a cancelled check ends: no error state.
+    fn allocate(&self, wanted: &[bool], cancel: &AtomicBool) -> io::Result<()> {
+        let routing = self.read_routing();
+        let want = |i: usize| wanted.get(i).copied().unwrap_or(true);
+        for (i, e) in self.entries.iter().enumerate() {
+            // The check was cancelled: stop, the way a cancelled check
+            // ends, with no error state.
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            if e.pad || e.len == 0 || !want(i) || routing.is_routed(i) {
+                continue;
+            }
+            let path = routing.paths.file(i);
+            create_parent(&path).map_err(|err| at(&path, err))?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|err| at(&path, err))?;
+            let old_len = file.metadata().map_err(|err| at(&path, err))?.len();
+            if reserve(&file, old_len, e.len, cancel).map_err(|err| at(&path, err))? {
+                // The file is sized now: `open_writable` must not repeat it.
+                let mut st = self.lock();
+                st.sized.insert(i);
+            }
+        }
+        Ok(())
+    }
+
     fn set_file_priorities(&self, wanted: &[bool]) -> io::Result<()> {
         let want = |i: usize| wanted.get(i).copied().unwrap_or(true);
         let mut guard = self.write_routing();
@@ -1154,6 +1252,34 @@ mod tests {
             .map(|(p, l, d)| (p.as_slice(), *l, *d))
             .collect();
         torrent("t", &refs, 16)
+    }
+
+    /// The zero fill stops at the cancel flag: nothing (or at most one
+    /// block) is written and it returns promptly.
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    #[test]
+    fn zero_fill_stops_at_the_cancel_flag() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        let start = Instant::now();
+        let completed = zero_fill(&file, 0, 100 * 1024 * 1024, &cancel).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!completed, "a cancelled fill reports incomplete");
+        let len = file.metadata().unwrap().len();
+        assert!(
+            len < 2 * 1024 * 1024,
+            "nothing or at most one block written: {len}"
+        );
     }
 
     #[test]

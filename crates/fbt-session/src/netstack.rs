@@ -42,7 +42,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::SessionError;
 use crate::net::{
-    ListenError, LsdHub, bind_all, fallback_udp, start_dht, start_port_mapping, utp_for,
+    ListenError, LsdHub, Prebound, bind_all, fallback_udp, start_dht, start_port_mapping, utp_for,
     utp_sockets,
 };
 use crate::settings::{NetworkSettings, Settings};
@@ -151,8 +151,10 @@ impl NetStack {
 
     /// Builds the stack for `generation` as `net` says (through
     /// [`NetworkSettings::effective`]): binds `addrs` (the
-    /// addresses the previous stack had bound, or [`Settings::listen_addrs`]
-    /// at the session's start), opens the UDP side (the one socket of the
+    /// addresses the previous stack had bound, the stored
+    /// [`NetworkSettings::listen_addrs`] on a change of them or after a
+    /// failed change, or [`Settings::listen_addrs`] at the session's start),
+    /// opens the UDP side (the one socket of the
     /// SOCKS5 relay `relay` when given, else the shared sockets only when the
     /// session has no proxy: any proxy that does not relay UDP leaves no UDP
     /// socket at all), starts the DHT on `dht_state` (only when a UDP socket
@@ -169,6 +171,33 @@ impl NetStack {
         generation: u64,
         relay: Option<Socks5Udp>,
     ) -> Result<NetStack, SessionError> {
+        Self::build_with(
+            settings,
+            net,
+            addrs,
+            Vec::new(),
+            dht_state,
+            generation,
+            relay,
+        )
+        .await
+    }
+
+    /// [`build`](Self::build) with some of `addrs` handled already:
+    /// `bound[i]` is what [`prebind`](crate::net::prebind) did with
+    /// `addrs[i]` before the previous stack was shut down (see
+    /// [`bind_all`]); the others are bound here, as `build` binds them.
+    /// Every endpoint of `bound` is dropped (its sockets closed) when the
+    /// build fails.
+    pub(crate) async fn build_with(
+        settings: &Settings,
+        net: &NetworkSettings,
+        addrs: &[SocketAddr],
+        bound: Vec<Prebound>,
+        dht_state: Option<Vec<u8>>,
+        generation: u64,
+        relay: Option<Socks5Udp>,
+    ) -> Result<NetStack, SessionError> {
         // The effective settings: `net` (as the caller set it) with the
         // proxy's own rules applied, so the stack is built exactly as
         // `Settings` validation saw it (`NetworkSettings::effective`: an HTTP
@@ -177,17 +206,20 @@ impl NetStack {
         let applied = net.effective();
         let mut effective = settings.clone();
         effective.set_network(applied.clone());
+        // The tracker client's HTTP(S) connections, web seeds included, and
+        // its own UDP sockets leave from the bind addresses too.
+        effective.tracker.bind = applied.bind.clone();
         // Any proxy that does not relay UDP turns UDP off entirely: no socket
         // is bound (so no DHT, no uTP, no UDP trackers, and nothing sends
         // from the host's own address), by the 3.3 ruling. A direct session
         // binds the shared sockets; a relayed proxy's one socket comes from
         // its association instead.
         let bind_udp = relay.is_none() && effective.proxy.kind == ProxyKind::None;
-        let (endpoints, listen_errors) = bind_all(&effective, &applied, addrs, bind_udp).await?;
+        let (endpoints, listen_errors) = bind_all(&effective, &applied, addrs, bound, bind_udp)?;
         let local_addrs: Vec<SocketAddr> = endpoints.iter().map(|e| e.addr).collect();
         let relayed = relay.is_some();
         let udp: Vec<SharedUdpSocket> = match relay {
-            Some(assoc) => vec![bind_relay(&local_addrs, assoc)?],
+            Some(assoc) => vec![bind_relay(&local_addrs, applied.bind.as_deref(), assoc)?],
             None if bind_udp => {
                 let mut udp: Vec<SharedUdpSocket> =
                     endpoints.iter().filter_map(|e| e.udp.clone()).collect();
@@ -407,20 +439,35 @@ impl NetStack {
 }
 
 /// A UDP socket on a free port of `local_addrs`' first IP of the relay's
-/// family (IPv4 in practice), else the unspecified address.
+/// family (IPv4 in practice), else the unspecified address. With `bind` set
+/// ([`Settings::bind`]) the socket is on `bind`'s address of the relay's
+/// family instead, and without one the build fails rather than send from
+/// any other address.
 fn bind_relay(
     local_addrs: &[SocketAddr],
+    bind: Option<&[std::net::IpAddr]>,
     assoc: Socks5Udp,
 ) -> Result<SharedUdpSocket, SessionError> {
     let v4 = assoc.relay().is_ipv4();
-    let ip = local_addrs.iter().find(|a| a.is_ipv4() == v4).map_or(
-        if v4 {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-        } else {
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        },
-        SocketAddr::ip,
-    );
+    let ip = match bind {
+        Some(bind) => *bind
+            .iter()
+            .find(|ip| ip.is_ipv4() == v4 && fbt_net::tcp::bind_addr_problem(**ip).is_none())
+            .ok_or_else(|| {
+                SessionError::Proxy(fbt_net::proxy::ProxyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no bind address of the SOCKS5 relay's family",
+                )))
+            })?,
+        None => local_addrs.iter().find(|a| a.is_ipv4() == v4).map_or(
+            if v4 {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            },
+            SocketAddr::ip,
+        ),
+    };
     SharedUdpSocket::bind_relayed(SocketAddr::new(ip, 0), assoc)
         .map_err(|e| SessionError::Proxy(fbt_net::proxy::ProxyError::Io(e)))
 }
@@ -500,6 +547,57 @@ mod tests {
         NetStack::build(&settings, &net, &settings.listen_addrs, None, 1, None)
             .await
             .expect("the stack")
+    }
+
+    /// A bound stack runs no LSD, UPnP or NAT-PMP even with all three switched
+    /// on in the raw settings: `effective()` turns them off before the stack
+    /// starts anything. Every one of them is pointed at loopback (a unicast
+    /// LSD group, the gateway, the SSDP address), so even a stack that did
+    /// start them would send nothing beyond this host; none of those
+    /// destinations gets a datagram.
+    #[tokio::test]
+    async fn a_bound_stack_runs_no_local_network_feature() {
+        let cap = audit::capture();
+        let lo = std::net::IpAddr::from(Ipv4Addr::LOCALHOST);
+        let quiet = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let mut settings = Settings {
+            listen_addrs: vec![SocketAddr::new(lo, 0)],
+            bind: Some(vec![lo]),
+            dht_enabled: false,
+            dht_bootstrap_nodes: Vec::new(),
+            enable_lsd: true,
+            enable_upnp: true,
+            enable_natpmp: true,
+            lsd_bind: Some(SocketAddr::new(lo, 0)),
+            lsd_groups: vec![quiet],
+            nat_gateway: Some(Ipv4Addr::LOCALHOST),
+            upnp_ssdp_addr: quiet,
+            ..Settings::default()
+        };
+        settings.natpmp_port = 9;
+        let net = settings.network();
+        let stack = NetStack::build(&settings, &net, &settings.listen_addrs, None, 1, None)
+            .await
+            .expect("the stack");
+        // Give anything started a moment to send its first datagram.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let sent: Vec<Outbound> = cap
+            .take()
+            .into_iter()
+            .filter(|o| matches!(o, Outbound::UdpSend(a) | Outbound::TcpConnect(a) if a.port() == 9 || a.port() == 5351))
+            .collect();
+        assert!(sent.is_empty(), "local-network traffic: {sent:?}");
+        assert!(!stack.lsd.is_running(), "LSD runs on a bound stack");
+        assert!(
+            stack.portmap.is_none(),
+            "port mapping runs on a bound stack"
+        );
+        assert!(
+            !stack.net.enable_lsd && !stack.net.enable_upnp && !stack.net.enable_natpmp,
+            "{:?}",
+            stack.net
+        );
+        stack.abort();
     }
 
     /// The addresses `flood` pings, so a test can look for datagrams to them.

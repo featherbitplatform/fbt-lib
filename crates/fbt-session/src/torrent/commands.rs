@@ -171,6 +171,14 @@ impl Actor {
                 self.on_network_changed(generation, close_tcp);
                 let _ = tx.send(());
             }
+            Cmd::ConnectionSettingsChanged { keep, tx } => {
+                self.on_connection_settings_changed(keep);
+                let _ = tx.send(());
+            }
+            Cmd::DiskSettingsChanged { tx } => {
+                self.flush_and_wait().await;
+                let _ = tx.send(());
+            }
             Cmd::NetworkReady(generation) => {
                 self.on_network_ready(generation);
             }
@@ -190,6 +198,11 @@ impl Actor {
             }
             Cmd::StatusTicks(tx) => {
                 let _ = tx.send(self.status_ticks);
+            }
+            Cmd::PeerCount(tx) => {
+                // Connecting peers count: a dial in flight is a peer the
+                // limits must hold.
+                let _ = tx.send(self.live_peers());
             }
             Cmd::Shutdown(tx) => {
                 let _ = self.stop(None).await;

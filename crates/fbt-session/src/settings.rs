@@ -1,6 +1,6 @@
 //! Session settings.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use fbt_net::lsd::{LSD_V4, LSD_V6};
@@ -54,6 +54,180 @@ pub enum EncryptionPolicy {
     Disabled,
 }
 
+/// How a torrent's files are given their length on disk when the torrent is
+/// added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum AllocationMode {
+    /// Files are created when first written, extended with a hole where the
+    /// filesystem supports one (the default). On Windows the files are
+    /// allocated anyway, since the filesystem is not asked to mark them
+    /// sparse.
+    #[default]
+    Sparse,
+    /// Every wanted file is given its full length on disk on the
+    /// torrent's first check: blocks are reserved up front (Linux and
+    /// Android `fallocate`, Windows file extension, everywhere else a
+    /// zero fill in 1 MiB blocks over the range that did not exist yet),
+    /// so a full disk fails here with the OS message rather than
+    /// mid-download. Skipped files are not allocated, and a file that
+    /// becomes wanted later is not allocated (only the files wanted when
+    /// the torrent is added).
+    ///
+    /// A filesystem without `fallocate` support (some network and FUSE
+    /// mounts) puts the torrent in its error state on Linux and Android.
+    /// A cancelled first check gives up the fill instead of erroring.
+    /// A torrent resumed from trusted resume data runs no check, so no
+    /// allocation happens: an allocation interrupted by a shutdown is
+    /// not resumed in the next session.
+    Full,
+}
+
+/// The connection limits, the encryption policy and the PEX switch of a
+/// session: [`Settings::max_peers_global`],
+/// [`Settings::max_peers_per_torrent`], [`Settings::encryption`] and
+/// [`Settings::pex_enabled`], changed at runtime with
+/// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
+///
+/// A session built with [`Settings::connection`] runs with these values; a
+/// later change replaces them on the running session. The two limits are
+/// refused when zero, the same as the rest of [`Settings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct ConnectionSettings {
+    /// Connected peers across all torrents.
+    pub max_peers_global: usize,
+    /// Connected peers per torrent.
+    pub max_peers_per_torrent: usize,
+    /// MSE/PE policy for outgoing and incoming connections.
+    pub encryption: EncryptionPolicy,
+    /// Exchange peers with connected peers (BEP 11 `ut_pex`). Private
+    /// torrents never do, whatever this says.
+    pub pex_enabled: bool,
+}
+
+impl ConnectionSettings {
+    /// A pair of limits, an encryption policy and a PEX switch.
+    pub fn new(
+        max_peers_global: usize,
+        max_peers_per_torrent: usize,
+        encryption: EncryptionPolicy,
+        pex_enabled: bool,
+    ) -> Self {
+        ConnectionSettings {
+            max_peers_global,
+            max_peers_per_torrent,
+            encryption,
+            pex_enabled,
+        }
+    }
+
+    /// Checks the limits are not zero; the error names the field.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.max_peers_global == 0 {
+            return Err("max_peers_global must be greater than zero".to_owned());
+        }
+        if self.max_peers_per_torrent == 0 {
+            return Err("max_peers_per_torrent must be greater than zero".to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl Default for ConnectionSettings {
+    /// The values [`Settings::default`] has for the four fields.
+    fn default() -> Self {
+        Settings::default().connection()
+    }
+}
+
+/// The disk settings of a session: the write-back cache size, the file
+/// allocation mode and the recheck on completion:
+/// [`Settings::cache_size`], [`Settings::allocation`] and
+/// [`Settings::recheck_on_completion`], changed at runtime with
+/// [`Session::set_disk_settings`](crate::Session::set_disk_settings).
+///
+/// A session built with [`Settings::disk`] runs with these values; a later
+/// change replaces them on the running session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct DiskSettings {
+    /// The session-wide bound on the write-back cache, in bytes (0:
+    /// write-through). Changed at runtime; a smaller size flushes the dirty
+    /// pieces before the setter returns.
+    pub cache_size: u64,
+    /// How a torrent's files are given their length on disk when the
+    /// torrent is added (see [`AllocationMode`]).
+    pub allocation: AllocationMode,
+    /// Check the data of a torrent before it becomes a seed: a torrent
+    /// paused at the last flush finishes without the check, and a storage
+    /// that keeps returning bad data makes the torrent download and check
+    /// again without end.
+    pub recheck_on_completion: bool,
+}
+
+impl DiskSettings {
+    /// A cache size, an allocation mode and the recheck switch.
+    pub fn new(cache_size: u64, allocation: AllocationMode, recheck_on_completion: bool) -> Self {
+        DiskSettings {
+            cache_size,
+            allocation,
+            recheck_on_completion,
+        }
+    }
+}
+
+impl Default for DiskSettings {
+    /// The values [`Settings::default`] has for the three fields.
+    fn default() -> Self {
+        Settings::default().disk()
+    }
+}
+
+/// The seeding limits of a session: the share ratio and the total seeding
+/// time an auto-managed seed is allowed ([`Settings::seed_ratio_limit`],
+/// [`Settings::seed_time_limit`], changed at runtime with
+/// [`Session::set_seed_limits`](crate::Session::set_seed_limits)).
+///
+/// An auto-managed seed that reaches the ratio pauses, leaves the queue's
+/// control (so resuming it seeds on) and emits
+/// [`Event::SeedLimitReached`](crate::Event::SeedLimitReached); the same for
+/// the seeding time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct SeedLimits {
+    /// The share ratio: `total_uploaded / max(total_downloaded,
+    /// total_wanted)`, so a torrent added complete counts its whole size as
+    /// downloaded. `None` is no limit. Finite and not negative.
+    pub ratio: Option<f64>,
+    /// The total seeding time ([`TorrentStatus::seeding_time`](crate::TorrentStatus::seeding_time)).
+    /// `None` is no limit.
+    pub time: Option<Duration>,
+}
+
+impl SeedLimits {
+    /// A pair of limits: `ratio` and `time`.
+    pub fn new(ratio: Option<f64>, time: Option<Duration>) -> Self {
+        SeedLimits { ratio, time }
+    }
+
+    /// Checks the ratio is finite and not negative; the error names the
+    /// field.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.ratio.is_some_and(|r| !r.is_finite() || r < 0.0) {
+            return Err("seed_ratio_limit must be finite and not negative".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// Tunables for a session and its torrents.
 ///
 /// Build with [`Settings::default`] and assign the fields to change.
@@ -61,8 +235,9 @@ pub enum EncryptionPolicy {
 /// (zero intervals and timeouts that drive timers, queues of zero or beyond
 /// [`MAX_EVENT_QUEUE`] / [`MAX_INCOMING_REQUESTS`], a metadata cap outside
 /// 16 KiB..=[`MAX_METADATA_SIZE`], a DHT bootstrap entry that is not
-/// `host:port`, an empty or duplicated `listen_addrs`, every transport
-/// switched off, `disk_threads` or `max_active_checks` outside 1..=64, a zero
+/// `host:port`, an empty (without `bind`) or duplicated `listen_addrs`, a
+/// `listen_addrs` entry outside `bind`, every transport switched off,
+/// `disk_threads` or `max_active_checks` outside 1..=64, a zero
 /// `max_peers_per_ip`, a zero `read_ahead.time` or `read_ahead.bitrate`, a
 /// zero `queue.interval`, a negative or non-finite `seed_ratio_limit`) with
 /// [`SessionError::InvalidSettings`](crate::SessionError::InvalidSettings).
@@ -78,11 +253,81 @@ pub struct Settings {
     /// routable address first. An IPv6 address binds
     /// IPv6-only, so `0.0.0.0:p` and `[::]:p` can share a port. An address
     /// that cannot be bound is skipped and reported by
-    /// [`Session::listen_errors`](crate::Session::listen_errors).
+    /// [`Session::listen_errors`](crate::Session::listen_errors). Changed at
+    /// runtime through [`NetworkSettings::listen_addrs`] with
+    /// [`Session::set_network_settings`](crate::Session::set_network_settings),
+    /// which refuses a new list unless every address of it binds.
     pub listen_addrs: Vec<SocketAddr>,
-    /// Connected peers per torrent.
+    /// Local addresses the session's outgoing connections and datagrams
+    /// leave from (default `None`: the OS picks, as before). Meant to keep a
+    /// session's traffic on the addresses of one interface, a VPN's say.
+    ///
+    /// This binds source addresses, not an interface: which interface a
+    /// packet with that source leaves by is the system's routing decision (on
+    /// a host with the weak host model, routes alone decide it). Route the
+    /// addresses to the interface they belong to.
+    ///
+    /// With `Some(addrs)`:
+    ///
+    /// - Every outgoing TCP connection (peers, HTTP and HTTPS trackers, web
+    ///   seeds, and the connection to a proxy) is made from a socket bound to
+    ///   the first address of `addrs` of the destination's family. A
+    ///   destination whose family has no address in `addrs` is not dialled at
+    ///   all, and an address that cannot be bound (an interface that is gone)
+    ///   fails the connection: there is never a retry from an unbound socket.
+    /// - Every `listen_addrs` entry must use an address of `addrs`; a
+    ///   wildcard (`0.0.0.0`, `[::]`) is refused, and so are, in `addrs` and
+    ///   in `listen_addrs`, an unspecified address, an IPv4-mapped IPv6
+    ///   address (`::ffff:a.b.c.d`, the IPv4 address under another name, and
+    ///   the IPv4 wildcard for `::ffff:0.0.0.0`) and a link-local IPv6 address
+    ///   (`fe80::/10`, which needs a scope id an `IpAddr` cannot carry), and
+    ///   multicast and broadcast addresses. uTP, the DHT and UDP trackers
+    ///   send from the listen sockets, so they leave from those addresses
+    ///   too; a UDP tracker of a family without a listen socket is sent from
+    ///   a socket bound to that family's address in `addrs` (none without
+    ///   one), and a SOCKS5 relay's UDP socket is bound to its family's
+    ///   address (the network change fails without one). `listen_addrs` may be empty: the
+    ///   session then dials out but does not listen.
+    /// - LSD, UPnP and NAT-PMP are off ([`NetworkSettings::effective`]):
+    ///   they talk to the local network from the default interface.
+    /// - `Some(vec![])` dials nothing and listens on nothing.
+    /// - A destination given as an IPv4-mapped IPv6 address
+    ///   (`[::ffff:a.b.c.d]`) counts as IPv6: it is dialled from the IPv6
+    ///   address of `addrs`, and not at all without one.
+    ///
+    /// Not covered: host names are looked up with the system resolver, which
+    /// is not bound to these addresses (resolve through a proxy with
+    /// [`ProxyConfig::proxy_hostnames`] to keep names off the host's own
+    /// resolver).
+    ///
+    /// Changed at runtime through [`NetworkSettings::bind`] with
+    /// [`Session::set_network_settings`](crate::Session::set_network_settings),
+    /// which closes every existing connection with
+    /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
+    /// when the value changes. A change to a value with `bind: Some` that
+    /// fails while building the new network stack is stored anyway (the
+    /// exception to "a failed change changes nothing"): the session stays
+    /// without network and retries the bound value, and never goes back to
+    /// an unbound one on its own.
+    ///
+    /// The guarantee, exactly: once a call that sets or changes `bind` has
+    /// returned, the session opens no connection and hands no more data to
+    /// a socket bound elsewhere. Data already handed to the operating system
+    /// before the call (a socket's send buffer) may still be transmitted
+    /// while that socket closes, from its old address, and its closing
+    /// packets follow (idle pooled HTTP connections among them). Before it
+    /// returns, any change of `bind` closes the connections of the old
+    /// addresses and awaits their tasks (2 s at most, after which those
+    /// still open are dropped); a change from unbound to bound also shuts
+    /// the old stack down, which removes its UPnP and NAT-PMP port mappings
+    /// and sends its LSD goodbye from the default interface, bounded at 2 s;
+    /// a session that was already bound never runs these.
+    pub bind: Option<Vec<IpAddr>>,
+    /// Connected peers per torrent. Changed at runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub max_peers_per_torrent: usize,
-    /// Connected peers across all torrents.
+    /// Connected peers across all torrents. Changed at runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub max_peers_global: usize,
     /// Connections a torrent accepts from one IP address (non-zero; an
     /// IPv4-mapped address counts as its IPv4 address). Further ones are
@@ -154,7 +399,9 @@ pub struct Settings {
     pub connect_timeout: Duration,
     /// Time allowed for the handshake exchange, the MSE handshake included.
     pub handshake_timeout: Duration,
-    /// MSE/PE policy for outgoing and incoming connections.
+    /// MSE/PE policy for outgoing and incoming connections. Changed at
+    /// runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub encryption: EncryptionPolicy,
     /// A peer that sends nothing for this long is disconnected (non-zero).
     pub peer_idle_timeout: Duration,
@@ -239,7 +486,8 @@ pub struct Settings {
     #[doc(hidden)]
     pub dht_query_rate_per_ip: u32,
     /// Exchange peers with connected peers (BEP 11 `ut_pex`). Private
-    /// torrents never do, whatever this says.
+    /// torrents never do, whatever this says. Changed at runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub pex_enabled: bool,
     /// Time between PEX messages to one peer (non-zero); a peer's own
     /// messages are accepted at most once per three quarters of it.
@@ -365,7 +613,31 @@ pub struct Settings {
     /// pieces in progress per torrent, and none while a write is in
     /// flight), so its speed is bounded by the disk's write latency; keep
     /// it for testing or memory-starved hosts.
+    ///
+    /// Changed at runtime with
+    /// [`Session::set_disk_settings`](crate::Session::set_disk_settings): a
+    /// smaller size writes every dirty piece before the setter returns, a
+    /// larger or equal size leaves them alone. [`disk`](Self::disk) reads
+    /// the current value.
     pub cache_size: u64,
+    /// How a torrent's files are given their length on disk when the
+    /// torrent is added ([`AllocationMode`], the default [`Sparse`](AllocationMode::Sparse)).
+    /// Changed at runtime with
+    /// [`Session::set_disk_settings`](crate::Session::set_disk_settings);
+    /// the change applies to torrents added after it, and [`disk`](Self::disk)
+    /// reads all three disk fields.
+    pub allocation: AllocationMode,
+    /// Whether a finished download re-checks its data before it becomes a
+    /// seed ([`TorrentState::CheckingFiles`](crate::TorrentState::CheckingFiles)):
+    /// pieces that fail are downloaded again and the torrent finishes after
+    /// the check passes, `Event::TorrentFinished` still firing exactly once.
+    /// The check closes the torrent's peers, as a recheck does. A torrent
+    /// added already complete is not rechecked. A torrent that is paused
+    /// when its last piece is flushed finishes without the check. A
+    /// storage that keeps returning bad data makes the torrent download
+    /// and check again without end. Changed at runtime with
+    /// [`Session::set_disk_settings`](crate::Session::set_disk_settings).
+    pub recheck_on_completion: bool,
     /// How long a verified piece may stay unwritten (30 s). Non-zero.
     pub cache_expiry: Duration,
     /// The session-wide limit, in bytes per second each way (0:
@@ -457,11 +729,15 @@ pub struct Settings {
     /// [`Event::SeedLimitReached`](crate::Event::SeedLimitReached) (`None`,
     /// the default: no limit). The ratio is `total_uploaded / max(
     /// total_downloaded, total_wanted)`, so a torrent added complete counts
-    /// its whole size as downloaded. Finite and not negative.
+    /// its whole size as downloaded. Finite and not negative. Changed at
+    /// runtime with
+    /// [`Session::set_seed_limits`](crate::Session::set_seed_limits).
     pub seed_ratio_limit: Option<f64>,
     /// An auto-managed seed that has seeded this long in all
     /// ([`TorrentStatus::seeding_time`](crate::TorrentStatus::seeding_time))
-    /// stops likewise (`None`, the default: no limit).
+    /// stops likewise (`None`, the default: no limit). Changed at runtime
+    /// with
+    /// [`Session::set_seed_limits`](crate::Session::set_seed_limits).
     pub seed_time_limit: Option<Duration>,
     /// Answer peers' BEP 52 `hash request`s (the default, `true`). With it
     /// off this session refuses every incoming one with `hash reject`, even
@@ -558,17 +834,7 @@ impl Settings {
                 self.max_active_checks
             ));
         }
-        if self.listen_addrs.is_empty() {
-            return Err("listen_addrs must not be empty".to_owned());
-        }
-        let addrs = &self.listen_addrs;
-        if let Some(dup) = addrs
-            .iter()
-            .enumerate()
-            .find_map(|(i, a)| addrs.iter().take(i).any(|b| b == a).then_some(a))
-        {
-            return Err(format!("listen_addrs has {dup} twice"));
-        }
+        check_listen_addrs(&self.listen_addrs, self.bind.as_deref())?;
         if self.max_peers_per_ip == 0 {
             return Err("max_peers_per_ip must be greater than zero".to_owned());
         }
@@ -580,21 +846,75 @@ impl Settings {
                 "dht_bootstrap_nodes entries must be host:port, got {bad:?}"
             ));
         }
-        if self
-            .seed_ratio_limit
-            .is_some_and(|r| !r.is_finite() || r < 0.0)
-        {
-            return Err("seed_ratio_limit must be finite and not negative".to_owned());
-        }
+        self.seed_limits().validate()?;
+        self.connection().validate()?;
         self.queue.validate()?;
         self.proxy.validate().map_err(|e| format!("proxy: {e}"))?;
         self.read_ahead.validate()
     }
 
-    /// The runtime network settings this session starts with: the proxy and
-    /// the proxy-related switches (`dht_enabled`, `enable_lsd`,
-    /// `enable_upnp`, `enable_natpmp`, `enable_incoming_tcp`,
-    /// `enable_incoming_utp`, `enable_outgoing_utp`). The inverse of
+    /// The seeding limits as a [`SeedLimits`]:
+    /// [`seed_ratio_limit`](Self::seed_ratio_limit) and
+    /// [`seed_time_limit`](Self::seed_time_limit).
+    pub fn seed_limits(&self) -> SeedLimits {
+        SeedLimits::new(self.seed_ratio_limit, self.seed_time_limit)
+    }
+
+    /// Assigns the fields [`seed_limits`](Self::seed_limits) reads;
+    /// everything else is left as it is.
+    pub fn set_seed_limits(&mut self, limits: SeedLimits) {
+        self.seed_ratio_limit = limits.ratio;
+        self.seed_time_limit = limits.time;
+    }
+
+    /// The connection limits, the encryption policy and the PEX switch as a
+    /// [`ConnectionSettings`]:
+    /// [`max_peers_global`](Self::max_peers_global),
+    /// [`max_peers_per_torrent`](Self::max_peers_per_torrent),
+    /// [`encryption`](Self::encryption) and
+    /// [`pex_enabled`](Self::pex_enabled). The inverse of
+    /// [`set_connection`](Self::set_connection); what
+    /// [`Session::connection_settings`](crate::Session::connection_settings)
+    /// reports.
+    pub fn connection(&self) -> ConnectionSettings {
+        ConnectionSettings::new(
+            self.max_peers_global,
+            self.max_peers_per_torrent,
+            self.encryption,
+            self.pex_enabled,
+        )
+    }
+
+    /// Assigns the fields [`connection`](Self::connection) reads; everything
+    /// else is left as it is.
+    pub fn set_connection(&mut self, c: ConnectionSettings) {
+        self.max_peers_global = c.max_peers_global;
+        self.max_peers_per_torrent = c.max_peers_per_torrent;
+        self.encryption = c.encryption;
+        self.pex_enabled = c.pex_enabled;
+    }
+
+    /// The disk settings as a [`DiskSettings`]:
+    /// [`cache_size`](Self::cache_size), [`allocation`](Self::allocation)
+    /// and [`recheck_on_completion`](Self::recheck_on_completion). The
+    /// inverse of [`set_disk`](Self::set_disk); what
+    /// [`Session::disk_settings`](crate::Session::disk_settings) reports.
+    pub fn disk(&self) -> DiskSettings {
+        DiskSettings::new(self.cache_size, self.allocation, self.recheck_on_completion)
+    }
+
+    /// Assigns the fields [`disk`](Self::disk) reads; everything else is
+    /// left as it is.
+    pub fn set_disk(&mut self, d: DiskSettings) {
+        self.cache_size = d.cache_size;
+        self.allocation = d.allocation;
+        self.recheck_on_completion = d.recheck_on_completion;
+    }
+
+    /// The runtime network settings this session starts with: the proxy, the
+    /// proxy-related switches (`dht_enabled`, `enable_lsd`, `enable_upnp`,
+    /// `enable_natpmp`, `enable_incoming_tcp`, `enable_incoming_utp`,
+    /// `enable_outgoing_utp`) and `listen_addrs`. The inverse of
     /// [`set_network`](Self::set_network); what
     /// [`Session::network_settings`](crate::Session::network_settings)
     /// reports. The session runs [`NetworkSettings::effective`] of it, which
@@ -610,6 +930,8 @@ impl Settings {
             enable_incoming_tcp: self.enable_incoming_tcp,
             enable_incoming_utp: self.enable_incoming_utp,
             enable_outgoing_utp: self.enable_outgoing_utp,
+            listen_addrs: self.listen_addrs.clone(),
+            bind: self.bind.clone(),
         }
     }
 
@@ -624,6 +946,8 @@ impl Settings {
         self.enable_incoming_tcp = net.enable_incoming_tcp;
         self.enable_incoming_utp = net.enable_incoming_utp;
         self.enable_outgoing_utp = net.enable_outgoing_utp;
+        self.listen_addrs = net.listen_addrs;
+        self.bind = net.bind;
     }
 
     /// The network settings' [`proxy_bypasses`](NetworkSettings::proxy_bypasses),
@@ -662,6 +986,7 @@ impl Default for Settings {
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, 6881)),
                 SocketAddr::from((Ipv6Addr::UNSPECIFIED, 6881)),
             ],
+            bind: None,
             max_peers_per_torrent: 50,
             max_peers_global: 200,
             max_peers_per_ip: 1,
@@ -724,6 +1049,8 @@ impl Default for Settings {
             disk_threads: 8,
             max_active_checks: 1,
             cache_size: 64 * 1024 * 1024,
+            allocation: AllocationMode::default(),
+            recheck_on_completion: false,
             cache_expiry: Duration::from_secs(30),
             rate_limit: RateLimit::default(),
             peer_class_limits: PeerClassLimits::default(),
@@ -746,7 +1073,9 @@ impl Default for Settings {
 /// goes through it ([`Settings::dht_enabled`], [`Settings::enable_lsd`],
 /// [`Settings::enable_upnp`], [`Settings::enable_natpmp`],
 /// [`Settings::enable_incoming_tcp`], [`Settings::enable_incoming_utp`],
-/// [`Settings::enable_outgoing_utp`]).
+/// [`Settings::enable_outgoing_utp`]), the listen addresses
+/// ([`Settings::listen_addrs`]) and the local addresses outgoing connections
+/// leave from ([`Settings::bind`]).
 ///
 /// A value is stored exactly as set and run through
 /// [`effective`](Self::effective), which applies the proxy's own rules (an
@@ -757,13 +1086,22 @@ impl Default for Settings {
 /// effective value says.
 ///
 /// [`Session::set_network_settings`](crate::Session::set_network_settings)
-/// applies a value at once, rebuilding the session's network stack: listeners
-/// and UDP sockets are rebound on the same ports, and with a different
+/// applies a value at once, rebuilding the session's network stack: the
+/// listeners and UDP sockets are rebound on the same ports, or, with a
+/// different [`listen_addrs`](Self::listen_addrs), on the new addresses,
+/// bound before the old ones close; with a different
 /// [`proxy`](Self::proxy) every peer connection, web seed request and tracker
 /// request of the old stack is closed with
 /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged).
 /// [`Settings::network`] and [`Settings::set_network`] convert to and from
 /// the flat [`Settings`] fields.
+///
+/// A value is applied whole. Since `listen_addrs` is part of it,
+/// [`Default`] (and a serialised value without `listen_addrs`, which
+/// deserialises to the default addresses) moves the listeners to
+/// [`Settings::default`]'s addresses: build a change from
+/// [`Session::network_settings`](crate::Session::network_settings) and
+/// change what you need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
@@ -787,6 +1125,48 @@ pub struct NetworkSettings {
     pub enable_incoming_utp: bool,
     /// Dial peers over uTP, as [`Settings::enable_outgoing_utp`].
     pub enable_outgoing_utp: bool,
+    /// The addresses to listen on, as [`Settings::listen_addrs`] (not empty,
+    /// no address twice). A port of 0 picks a free port; the value is kept
+    /// as asked for, so a port of 0 stays 0 here and an unchanged list is
+    /// not rebound ([`Session::local_addrs`](crate::Session::local_addrs)
+    /// has the ports bound). A new list is bound in full before the change
+    /// applies, or the change fails with
+    /// [`SessionError::Bind`](crate::SessionError::Bind) and nothing
+    /// changes, except for addresses already failing and addresses the
+    /// running session holds; see
+    /// [`Session::set_network_settings`](crate::Session::set_network_settings).
+    pub listen_addrs: Vec<SocketAddr>,
+    /// The local addresses outgoing connections and datagrams leave from, as
+    /// [`Settings::bind`] (default `None`: the OS picks); source addresses,
+    /// not an interface binding (routing stays the system's). With `Some`,
+    /// every `listen_addrs` entry must use one of them (a wildcard is
+    /// refused; unspecified, IPv4-mapped, link-local IPv6, multicast and
+    /// broadcast addresses are refused in both lists) and `listen_addrs` may
+    /// be empty; `Some(vec![])` dials and listens on nothing. An IPv4-mapped IPv6
+    /// destination counts as IPv6 and is not dialled without an IPv6 address
+    /// here. Host names are still looked up with the system resolver, which
+    /// is not bound. A change closes every existing connection with
+    /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
+    /// (their sockets are bound to the old addresses), and redials use the
+    /// new value. A serialised value without it deserialises to `None`.
+    ///
+    /// A change to a value with `bind: Some` that passes validation but
+    /// fails while the new stack is built is the one failed change that is
+    /// stored: see
+    /// [`Session::set_network_settings`](crate::Session::set_network_settings).
+    ///
+    /// Once a call that sets or changes `bind` has returned, the session
+    /// opens no connection and hands no more data to a socket bound
+    /// elsewhere; data already handed to the operating system before the
+    /// call (a socket's send buffer) may still be transmitted while that
+    /// socket closes, and its closing packets follow. Before it returns, any
+    /// change of `bind` closes the connections of the old addresses and
+    /// awaits their tasks (2 s at most, after which those still open are
+    /// dropped); a change from unbound to bound also shuts the old stack
+    /// down, which removes its UPnP and NAT-PMP port mappings and sends its
+    /// LSD goodbye from the default interface, bounded at 2 s; a session
+    /// that was already bound never runs these.
+    pub bind: Option<Vec<IpAddr>>,
 }
 
 impl NetworkSettings {
@@ -802,6 +1182,11 @@ impl NetworkSettings {
     /// UDP, so there the DHT and outgoing uTP stay as set (relayed) and only
     /// the never-proxied local-network features and the incoming transports
     /// go.
+    ///
+    /// With [`bind`](Self::bind) set, `enable_lsd`, `enable_upnp` and
+    /// `enable_natpmp` become false whatever the proxy is: they talk to the
+    /// local network from the default interface, which a bound session never
+    /// uses.
     ///
     /// Otherwise `self` is returned unchanged, except the 0.12.0 rule: an
     /// HTTP proxy with `proxy_peers` turns `enable_outgoing_utp` off (an HTTP
@@ -822,6 +1207,13 @@ impl NetworkSettings {
     /// reports what was set.
     pub fn effective(&self) -> NetworkSettings {
         let mut e = self.clone();
+        if e.bind.is_some() {
+            // Bound to local addresses: the local-network features use the
+            // default interface, so they do not run.
+            e.enable_lsd = false;
+            e.enable_upnp = false;
+            e.enable_natpmp = false;
+        }
         if e.proxy.kind == ProxyKind::None {
             return e;
         }
@@ -871,6 +1263,55 @@ impl NetworkSettings {
         }
         out
     }
+}
+
+/// The rules for `listen_addrs` and `bind`, the same at the start
+/// ([`Settings::validate`]) and on a runtime change (which validates the
+/// [`Settings`] the change would leave, [`NetworkSettings::listen_addrs`] and
+/// [`NetworkSettings::bind`] written back): no address twice; without `bind`
+/// not empty; with `bind` no unspecified, IPv4-mapped or link-local IPv6
+/// address in it (see `fbt_net::tcp::bind_addr_problem`), and every listen
+/// address one of its addresses (a wildcard or IPv4-mapped one refused),
+/// empty allowed.
+fn check_listen_addrs(addrs: &[SocketAddr], bind: Option<&[IpAddr]>) -> Result<(), String> {
+    match bind {
+        None if addrs.is_empty() => {
+            return Err("listen_addrs must not be empty".to_owned());
+        }
+        None => {}
+        Some(bind) => {
+            for ip in bind {
+                if let Some(why) = fbt_net::tcp::bind_addr_problem(*ip) {
+                    return Err(format!("bind must not hold {why} ({ip})"));
+                }
+            }
+            for a in addrs {
+                if a.ip().is_unspecified() {
+                    return Err(format!(
+                        "listen_addrs has the wildcard address {a}, refused while bind is set"
+                    ));
+                }
+                if let Some(why) = fbt_net::tcp::bind_addr_problem(a.ip()) {
+                    return Err(format!(
+                        "listen_addrs has {a}, {why}, refused while bind is set"
+                    ));
+                }
+                if !bind.contains(&a.ip()) {
+                    return Err(format!(
+                        "listen_addrs has {a}, whose address is not in bind"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(dup) = addrs
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| addrs.iter().take(i).any(|b| b == a).then_some(a))
+    {
+        return Err(format!("listen_addrs has {dup} twice"));
+    }
+    Ok(())
 }
 
 impl Default for NetworkSettings {
@@ -934,6 +1375,61 @@ mod tests {
         s.proxy.proxy_trackers = false;
         s.enable_lsd = true;
         assert_eq!(s.proxy_bypasses(), ["LSD"]);
+    }
+
+    /// A bound session runs no LSD, UPnP or NAT-PMP, with or without a
+    /// proxy: they would talk from the default interface.
+    #[test]
+    fn bind_turns_the_local_network_features_off() {
+        let mut net = Settings::default().network();
+        net.enable_lsd = true;
+        net.enable_upnp = true;
+        net.enable_natpmp = true;
+        net.bind = Some(vec![IpAddr::from([127, 0, 0, 1])]);
+        let e = net.effective();
+        assert!(!e.enable_lsd && !e.enable_upnp && !e.enable_natpmp, "{e:?}");
+        assert_eq!(e.bind, net.bind);
+        net.bind = None;
+        let e = net.effective();
+        assert!(e.enable_lsd && e.enable_upnp && e.enable_natpmp, "{e:?}");
+    }
+
+    /// The listen rules with and without `bind`.
+    #[test]
+    fn listen_addrs_must_use_a_bind_address() {
+        let lo = IpAddr::from([127, 0, 0, 1]);
+        let at = |ip: IpAddr| SocketAddr::new(ip, 0);
+        assert!(check_listen_addrs(&[], None).is_err());
+        assert!(check_listen_addrs(&[], Some(&[])).is_ok());
+        assert!(check_listen_addrs(&[], Some(&[lo])).is_ok());
+        assert!(check_listen_addrs(&[at(lo)], Some(&[lo])).is_ok());
+        assert!(check_listen_addrs(&[at(lo)], Some(&[])).is_err());
+        let other = IpAddr::from([127, 0, 0, 2]);
+        assert!(check_listen_addrs(&[at(other)], Some(&[lo])).is_err());
+        let any = IpAddr::from([0, 0, 0, 0]);
+        assert!(check_listen_addrs(&[at(any)], Some(&[lo])).is_err());
+        assert!(check_listen_addrs(&[at(any)], Some(&[lo, any])).is_err());
+        assert!(check_listen_addrs(&[at(lo), at(lo)], Some(&[lo])).is_err());
+        // IPv4-mapped (the IPv4 wildcard among them) and link-local IPv6
+        // addresses are refused in `bind` and, while bound, as listen
+        // addresses.
+        for bad in [
+            "::ffff:0.0.0.0",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "::",
+            "239.192.152.143",
+            "255.255.255.255",
+            "ff02::1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            let e = check_listen_addrs(&[], Some(&[lo, ip])).unwrap_err();
+            assert!(e.starts_with("bind must not hold"), "{bad}: {e}");
+            assert!(check_listen_addrs(&[at(ip)], Some(&[lo])).is_err(), "{bad}");
+        }
+        // Without `bind`, listen addresses are not judged this way.
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(check_listen_addrs(&[at(mapped)], None).is_ok());
     }
 
     /// A proxy-only value turns every bypass off, on the effective settings

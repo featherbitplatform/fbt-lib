@@ -53,6 +53,10 @@ pub enum Script {
     /// closed at once: the client takes a relay and the proxy drops the
     /// association immediately, so a session that rebuilds on a relay flaps.
     DropAssociation,
+    /// As [`RecordOnly`](Script::RecordOnly), but the UDP ASSOCIATE reply
+    /// names the relay's own address (`127.0.0.1:port`) as `BND.ADDR` rather
+    /// than `0.0.0.0`: a fake listening on IPv6 then hands out an IPv4 relay.
+    RecordOnlyRelayV4,
 }
 
 #[derive(Default)]
@@ -410,7 +414,10 @@ async fn connect(
     log: Arc<Mutex<Log>>,
 ) -> std::io::Result<()> {
     log.lock().unwrap().connects.push(target.text());
-    if matches!(script, Script::RecordOnly | Script::NoUdpRecordOnly(_)) {
+    if matches!(
+        script,
+        Script::RecordOnly | Script::RecordOnlyRelayV4 | Script::NoUdpRecordOnly(_)
+    ) {
         // The target must not be reached, only logged.
         return s
             .write_all(&reply(5, SocketAddr::from(([0, 0, 0, 0], 0))))
@@ -441,7 +448,11 @@ async fn associate(mut s: TcpStream, script: Script, log: Arc<Mutex<Log>>) -> st
     let relay = UdpSocket::bind("127.0.0.1:0").await?;
     let stranger = UdpSocket::bind("127.0.0.1:0").await?;
     // `0.0.0.0` means "the address you reached me at", as many proxies say.
-    let bnd = SocketAddr::from(([0, 0, 0, 0], relay.local_addr()?.port()));
+    let bnd = if script == Script::RecordOnlyRelayV4 {
+        relay.local_addr()?
+    } else {
+        SocketAddr::from(([0, 0, 0, 0], relay.local_addr()?.port()))
+    };
     {
         let mut log = log.lock().unwrap();
         log.relay = Some(relay.local_addr()?);
@@ -469,7 +480,7 @@ async fn associate(mut s: TcpStream, script: Script, log: Arc<Mutex<Log>>) -> st
                     client = Some(from);
                     let Some((dst, payload)) = decode(data) else { continue };
                     log.lock().unwrap().udp_targets.push(dst.text());
-                    if script == Script::RecordOnly {
+                    if matches!(script, Script::RecordOnly | Script::RecordOnlyRelayV4) {
                         // Logged, never forwarded: the target is not dialled.
                         continue;
                     }

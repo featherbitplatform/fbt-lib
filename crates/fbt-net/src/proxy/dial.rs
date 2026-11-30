@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -38,7 +38,10 @@ pub(crate) async fn resolve_proxy(host: &str, port: u16) -> io::Result<Vec<Socke
 /// Dials the proxy's resolved addresses with staggered attempts and returns
 /// the first to connect, dropping the rest. The caller bounds the whole call
 /// by the deadline it has left, so no attempt carries its own timeout.
-pub(crate) async fn dial_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+pub(crate) async fn dial_addrs(
+    addrs: &[SocketAddr],
+    bind: Option<&[IpAddr]>,
+) -> io::Result<TcpStream> {
     let order = interleaved(addrs);
     if order.is_empty() {
         return Err(io::Error::new(
@@ -46,30 +49,31 @@ pub(crate) async fn dial_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
             "no address to dial",
         ));
     }
-    staggered(order.into()).await
+    staggered(order.into(), bind).await
 }
 
 /// One attempt in flight.
 type Dial = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
 
-/// Starts one attempt on `addr`: the connect is recorded first, in the same
-/// step as the dial, because the name's `Lookup` records the name alone. A
+/// Starts one attempt on `addr`, from the local address `bind` names for its
+/// family (see [`crate::tcp::connect`], which records the connect in the same
+/// step as the dial, because the name's `Lookup` records the name alone). A
 /// test can hold the attempt open with [`hang_connect`], the position a
 /// blackholed route holds an attempt in production, so the next address is
 /// proved to be tried without waiting on a real timeout.
-fn connect_attempt(addr: SocketAddr) -> Dial {
+fn connect_attempt(addr: SocketAddr, bind: Option<Vec<IpAddr>>) -> Dial {
     Box::pin(async move {
-        // audit: each attempt dials the address the proxy's name resolved to,
-        // which the name's `Lookup` alone does not show.
-        audit::record(audit::Outbound::TcpConnect(addr));
-        // (tests) A connect a test asked to hold open, after the record.
+        // (tests) A connect a test asked to hold open, recorded as the dial it
+        // stands for.
         #[cfg(test)]
         if let Some(gate) = take_hang_gate(addr) {
+            audit::record(audit::Outbound::TcpConnect(addr));
             gate.park().await;
             return Err(io::Error::other("hung connect released"));
         }
-        // audit: recorded above, before the test hook that compiles out
-        TcpStream::connect(addr).await
+        // Each attempt dials the address the proxy's name resolved to, which
+        // the name's `Lookup` alone does not show: the helper records it.
+        crate::tcp::connect(addr, bind.as_deref()).await
     })
 }
 
@@ -109,7 +113,10 @@ fn interleaved(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 /// Starts the attempts staggered (RFC 8305), keeping the earlier ones in
 /// flight, and returns the first to connect. The first attempt starts at once;
 /// each next one a stagger later, or as soon as the previous one fails.
-async fn staggered(mut pending: VecDeque<SocketAddr>) -> io::Result<TcpStream> {
+async fn staggered(
+    mut pending: VecDeque<SocketAddr>,
+    bind: Option<&[IpAddr]>,
+) -> io::Result<TcpStream> {
     let mut in_flight: Vec<Dial> = Vec::new();
     let mut last: Option<io::Error> = None;
     let mut next = Some(tokio::time::Instant::now());
@@ -128,7 +135,7 @@ async fn staggered(mut pending: VecDeque<SocketAddr>) -> io::Result<TcpStream> {
                     break;
                 }
                 if let Some(addr) = pending.pop_front() {
-                    in_flight.push(connect_attempt(addr));
+                    in_flight.push(connect_attempt(addr, bind.map(<[IpAddr]>::to_vec)));
                     next = Some(tokio::time::Instant::now() + STAGGER);
                 }
             }
@@ -284,7 +291,7 @@ mod tests {
         let gate = hang_connect(hung);
 
         let started = Instant::now();
-        let dialled = tokio::time::timeout(Duration::from_secs(2), dial_addrs(&[hung, live]))
+        let dialled = tokio::time::timeout(Duration::from_secs(2), dial_addrs(&[hung, live], None))
             .await
             .expect("the dial did not finish inside 2 s")
             .expect("the dial failed");
@@ -304,7 +311,7 @@ mod tests {
         let started = Instant::now();
         // The dial is bounded by this deadline: 30 s, so the bound below is
         // what catches a dial that waits the schedule out.
-        let e = tokio::time::timeout(Duration::from_secs(30), dial_addrs(&[a, b]))
+        let e = tokio::time::timeout(Duration::from_secs(30), dial_addrs(&[a, b], None))
             .await
             .expect("the dial did not finish inside 30 s")
             .expect_err("the dial succeeded against closed ports");
@@ -347,7 +354,7 @@ mod tests {
             gate.release();
         };
         let (dialled, ()) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(5), dial_addrs(&addrs)),
+            tokio::time::timeout(Duration::from_secs(5), dial_addrs(&addrs, None)),
             release,
         );
         let recs = cap.take();

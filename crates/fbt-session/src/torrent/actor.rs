@@ -47,6 +47,7 @@ use crate::picker::{PeerKey, PiecePicker};
 use crate::rate::RateMeter;
 use crate::resume::ResumeState;
 use crate::session::{AddTorrent, Priority, SessionInner, Shared, TorrentSource, wire_hashes};
+use crate::settings::AllocationMode;
 use crate::status::{TorrentState, TorrentStatus};
 use crate::storage::cache::{FlushReason, PieceCache};
 use crate::storage::{Storage, error_path};
@@ -189,6 +190,20 @@ impl WantedFiles {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner()).clone();
         storage.set_file_priorities(&flags)
+    }
+
+    /// Gives every wanted file its full length on disk. Blocking: disk
+    /// threads only. Called right after [`apply`](Self::apply), so the
+    /// storage knows which files are skipped. `cancel` is the check's
+    /// cancel flag: the storage gives up at it.
+    pub(super) fn allocate(
+        &self,
+        storage: &dyn Storage,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()> {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        storage.allocate(&flags, cancel)
     }
 }
 
@@ -392,6 +407,18 @@ pub(crate) struct Actor {
     pub(super) finish_pending: bool,
     /// The flush before `TorrentFinished` is running.
     pub(super) finish_flush: bool,
+    /// A completion check is under way: the finish waits for it. Consumed
+    /// by `on_checked`, which re-arms `finish_pending` when the check
+    /// passes.
+    pub(super) finish_after_check: bool,
+    /// The check for this completion is done, so the next `on_flushed`
+    /// emits `TorrentFinished`. Reset when the next completion begins.
+    pub(super) completion_checked: bool,
+    /// The file allocation mode this torrent was added with.
+    pub(super) allocation: AllocationMode,
+    /// Whether the first check job of this session finished its
+    /// allocation: allocation happens only on the first check.
+    pub(super) allocation_done: bool,
     /// The first write error since the last `stop` began: `stop` reports
     /// it, since its data was lost.
     pub(super) write_error: Option<io::Error>,
@@ -520,11 +547,16 @@ impl Actor {
         let dht_rx = None;
         let cache = PieceCache::new(Arc::clone(&shared.cache), shared.settings.cache_expiry);
         let piece_reads = PieceReads::new(Arc::clone(&shared.cache));
+        // The mode is read once, here: a torrent added before a change keeps
+        // the mode of its add time.
+        let allocation = shared.disk_settings().allocation;
         let mut actor = Actor {
             ih,
             loaded,
             storage,
             magnet,
+            allocation,
+            allocation_done: false,
             metainfo_cell,
             metadata_check: false,
             check_seq: 0,
@@ -579,6 +611,8 @@ impl Actor {
             save_path,
             finish_pending: false,
             finish_flush: false,
+            finish_after_check: false,
+            completion_checked: false,
             piece_reads,
             write_error: None,
             rate,
@@ -1048,13 +1082,10 @@ impl Actor {
         }
     }
 
-    /// An auto-managed seed past [`Settings::seed_ratio_limit`] or
-    /// [`Settings::seed_time_limit`] pauses, leaves the queue's control
-    /// (so resuming it seeds on) and emits `SeedLimitReached`. Ratio:
-    /// uploaded over the larger of downloaded and wanted bytes.
-    ///
-    /// [`Settings::seed_ratio_limit`]: crate::Settings::seed_ratio_limit
-    /// [`Settings::seed_time_limit`]: crate::Settings::seed_time_limit
+    /// An auto-managed seed past the [`SeedLimits`](crate::SeedLimits)
+    /// limits pauses, leaves the queue's control (so resuming it seeds on)
+    /// and emits `SeedLimitReached`. Ratio: uploaded over the larger of
+    /// downloaded and wanted bytes.
     fn check_seed_limits(&mut self) {
         // During a storage move the pause could not flush: the check
         // waits for the tick after the move, when the verdict is the same.
@@ -1065,17 +1096,15 @@ impl Actor {
         {
             return;
         }
-        let s = &self.shared.settings;
+        let limits = self.shared.seed_limits();
         let base = self
             .counters
             .downloaded
             .max(self.loaded.as_ref().map_or(0, |l| l.total_wanted));
-        let ratio_hit = s
-            .seed_ratio_limit
+        let ratio_hit = limits
+            .ratio
             .is_some_and(|limit| base > 0 && self.counters.uploaded as f64 / base as f64 >= limit);
-        let time_hit = s
-            .seed_time_limit
-            .is_some_and(|limit| self.seeding_time >= limit);
+        let time_hit = limits.time.is_some_and(|limit| self.seeding_time >= limit);
         if !(ratio_hit || time_hit) {
             return;
         }
@@ -1235,6 +1264,8 @@ impl Actor {
         // The pieces not written yet are lost; the next resume rechecks.
         self.cache.discard_all();
         self.finish_pending = false;
+        self.finish_after_check = false;
+        self.completion_checked = false;
         self.refresh_state();
     }
 

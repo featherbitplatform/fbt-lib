@@ -5,6 +5,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -19,7 +20,9 @@ use fbt_net::proxy::{ProxyConfig, ProxyError, ProxyKind};
 
 #[cfg(test)]
 use crate::connector::StubResolver;
-use crate::connector::{Closed, ProxyConnector, Refused, Resolution, without_brackets};
+use crate::connector::{
+    Bind, Closed, ProxyConnector, Refused, Resolution, UntilClosed, without_brackets,
+};
 use crate::tls::{self, Connector};
 use crate::types::{MAX_TRACKER_ID_BYTES, MIN_INTERVAL, bounded_text};
 use crate::urlencode::url_encode_bytes;
@@ -118,7 +121,7 @@ impl Default for RedirectPolicy {
 }
 
 /// An HTTP client with its pooled connections.
-type HttpPool = Client<Connector, Empty<Bytes>>;
+type HttpPool = Client<UntilClosed<Connector>, Empty<Bytes>>;
 
 pub(crate) struct HttpClient {
     /// For announces: through the proxy with `proxy_trackers`.
@@ -160,6 +163,11 @@ impl HttpClient {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.is_set()
     }
+
+    /// The flag [`close`](Self::close) sets, for a request to stop on.
+    pub(crate) fn closed(&self) -> &Closed {
+        &self.closed
+    }
     /// Three clients over the same TLS setup: announces go through `proxy` when it sets
     /// `proxy_trackers`, web seeds and their guarded redirect hops when it sets `proxy_peers`.
     /// Proxy round trips are bounded by `cfg.http_timeout`.
@@ -190,6 +198,8 @@ impl HttpClient {
     ) -> Result<HttpClient, TrackerError> {
         let active = proxy.filter(|p| p.kind != ProxyKind::None);
         let closed = Closed::new();
+        // Every connection of every client leaves from `cfg.bind` (the proxy dial included).
+        let bind: Bind = cfg.bind.as_deref().map(Arc::from);
         let client = |use_proxy: bool, deny_internal: bool| -> Result<_, TrackerError> {
             let c = ProxyConnector::new(
                 active.filter(|_| use_proxy),
@@ -197,8 +207,11 @@ impl HttpClient {
                 deny_internal,
                 where_to_look.clone(),
                 closed.clone(),
-            );
-            Ok(Client::builder(TokioExecutor::new()).build(tls::build_connector(c)?))
+            )
+            .with_bind(bind.clone());
+            // The whole connect, TLS handshake included, ends when the client is closed.
+            let connector = UntilClosed::new(tls::build_connector(c)?, closed.clone());
+            Ok(Client::builder(TokioExecutor::new()).build(connector))
         };
         let seeds_proxied = active.is_some_and(|p| p.proxy_peers);
         Ok(HttpClient {

@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use fbt_core::audit;
 use fbt_net::addr::is_internal;
-use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp};
+use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp_from};
 use hyper::Uri;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
@@ -42,21 +43,55 @@ const MAX_GUARDED_ADDRESSES: usize = 64;
 /// one address after another, so a check made once, before the first of them, leaves every
 /// later dial to run on the replaced stack. It is created once per client and shared by every
 /// connector that client builds.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Closed(Arc<AtomicBool>);
+///
+/// It also ends what is already in flight: a dial in progress ([`dial_one`], the dial to a
+/// proxy) and a request of the client ([`TrackerClient`](crate::TrackerClient)'s methods) wait
+/// on it beside their own work and stop when it is set, dropping their sockets, so a replaced
+/// stack's socket does not keep sending (a SYN being retransmitted, an unbound UDP announce)
+/// after the session has moved on.
+#[derive(Clone, Debug)]
+pub(crate) struct Closed(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for Closed {
+    fn default() -> Closed {
+        Closed::new()
+    }
+}
 
 impl Closed {
     pub(crate) fn new() -> Closed {
-        Closed(Arc::new(AtomicBool::new(false)))
+        Closed(Arc::new(tokio::sync::watch::channel(false).0))
     }
 
-    /// Marks the stack closed: nothing else on its connectors may resolve or dial.
+    /// Marks the stack closed: nothing else on its connectors may resolve or dial, and what is
+    /// in flight stops.
     pub(crate) fn set(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.send_replace(true);
     }
 
     pub(crate) fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        *self.0.borrow()
+    }
+
+    /// Completes once the flag is set (at once if it already is).
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.0.subscribe();
+        // The sender lives in `self`, so the channel cannot close under us.
+        let _ = rx.wait_for(|closed| *closed).await;
+    }
+
+    /// Runs `fut` unless the flag is set first: `None` when it was (checked before every poll of
+    /// `fut`), and `fut` is then dropped, closing whatever socket it held.
+    pub(crate) async fn or_closed<F: Future>(&self, fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        let mut closed = std::pin::pin!(self.wait());
+        std::future::poll_fn(|cx| {
+            if closed.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            fut.as_mut().poll(cx).map(Some)
+        })
+        .await
     }
 
     /// The error a request refused on a replaced stack ends with.
@@ -66,6 +101,51 @@ impl Closed {
             "the stack this request belongs to was replaced",
         )
         .into()
+    }
+}
+
+/// The outermost connector of a client: `inner` (TLS over [`ProxyConnector`], or the
+/// [`ProxyConnector`] alone) with its whole connect, the TCP or proxy dial and the TLS handshake
+/// alike, dropped when `closed` is set. hyper-util's legacy client finishes a losing connect in a
+/// background task, so a connect whose TCP dial completed just before the stack was replaced
+/// would otherwise run its TLS handshake on the old socket for as long as the server takes;
+/// dropped here, the socket closes at once in whatever phase the connect is.
+#[derive(Clone, Debug)]
+pub(crate) struct UntilClosed<C> {
+    inner: C,
+    closed: Closed,
+}
+
+impl<C> UntilClosed<C> {
+    pub(crate) fn new(inner: C, closed: Closed) -> UntilClosed<C> {
+        UntilClosed { inner, closed }
+    }
+}
+
+impl<C> tower_service::Service<Uri> for UntilClosed<C>
+where
+    C: tower_service::Service<Uri>,
+    C::Future: Send + 'static,
+    C::Response: Send + 'static,
+    C::Error: Into<BoxError>,
+{
+    type Response = C::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<C::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connect = self.inner.call(uri);
+        let closed = self.closed.clone();
+        Box::pin(async move {
+            match closed.or_closed(connect).await {
+                Some(r) => r.map_err(Into::into),
+                None => Err(closed.refuse()),
+            }
+        })
     }
 }
 
@@ -198,6 +278,8 @@ pub(crate) enum ProxyConnector {
         timeout: Duration,
         /// Read before the lookup and before every dial: a replaced stack dials nothing (N1).
         closed: Closed,
+        /// The local addresses every dial leaves from (see [`fbt_net::tcp::connect`]).
+        bind: Bind,
     },
     /// Through `proxy`, the whole exchange bounded by `timeout`. With `guard`, a host name is
     /// resolved and judged here when the proxy would not resolve it, so the address the proxy
@@ -214,8 +296,14 @@ pub(crate) enum ProxyConnector {
         where_to_look: Resolution,
         /// Read before any record or dial: a replaced stack resolves and dials nothing (N3).
         closed: Closed,
+        /// The local addresses the dial to the proxy leaves from.
+        bind: Bind,
     },
 }
+
+/// The local addresses a connector's dials leave from: `None` lets the OS pick, `Some` binds
+/// every dial to the address of the destination's family (see [`fbt_net::tcp::connect`]).
+pub(crate) type Bind = Option<Arc<[IpAddr]>>;
 
 impl ProxyConnector {
     /// A direct connector, or one through `proxy` when it names a proxy. `deny_internal`:
@@ -237,14 +325,26 @@ impl ProxyConnector {
                 guard: deny_internal,
                 where_to_look,
                 closed,
+                bind: None,
             },
             _ => ProxyConnector::Direct {
                 where_to_look,
                 deny_internal,
                 timeout,
                 closed,
+                bind: None,
             },
         }
+    }
+
+    /// This connector with its dials leaving from `bind` (see [`Bind`]).
+    pub(crate) fn with_bind(mut self, bind: Bind) -> ProxyConnector {
+        match &mut self {
+            ProxyConnector::Direct { bind: b, .. } | ProxyConnector::Proxied { bind: b, .. } => {
+                *b = bind;
+            }
+        }
+        self
     }
 }
 
@@ -282,12 +382,14 @@ impl tower_service::Service<Uri> for ProxyConnector {
                 deny_internal,
                 timeout,
                 closed,
+                bind,
             } => {
-                let (where_to_look, deny_internal, timeout, closed) = (
+                let (where_to_look, deny_internal, timeout, closed, bind) = (
                     where_to_look.clone(),
                     *deny_internal,
                     *timeout,
                     closed.clone(),
+                    bind.clone(),
                 );
                 Box::pin(async move {
                     // Read when this future is polled, which for a connect the pool started
@@ -323,7 +425,7 @@ impl tower_service::Service<Uri> for ProxyConnector {
                             addr.set_port(port);
                         }
                     }
-                    dial_direct(&addrs, timeout, &closed).await
+                    dial_direct(&addrs, timeout, &closed, &bind).await
                 })
             }
             ProxyConnector::Proxied {
@@ -332,13 +434,15 @@ impl tower_service::Service<Uri> for ProxyConnector {
                 guard,
                 where_to_look,
                 closed,
+                bind,
             } => {
-                let (proxy, timeout, guard, where_to_look, closed) = (
+                let (proxy, timeout, guard, where_to_look, closed, bind) = (
                     proxy.clone(),
                     *timeout,
                     *guard,
                     where_to_look.clone(),
                     closed.clone(),
+                    bind.clone(),
                 );
                 Box::pin(async move {
                     // As in the direct arm: refuse before any lookup or dial when the stack
@@ -373,7 +477,12 @@ impl tower_service::Service<Uri> for ProxyConnector {
                     if closed.is_set() {
                         return Err(closed.refuse());
                     }
-                    let stream = connect_tcp(&proxy, target, timeout).await?;
+                    // The dial to the proxy and the tunnel negotiation stop when the stack is
+                    // replaced meanwhile, closing the socket.
+                    let stream = closed
+                        .or_closed(connect_tcp_from(&proxy, target, timeout, bind.as_deref()))
+                        .await
+                        .ok_or_else(|| closed.refuse())??;
                     Ok(TokioIo::new(stream))
                 })
             }
@@ -401,6 +510,7 @@ async fn dial_direct(
     addrs: &[SocketAddr],
     budget: Duration,
     closed: &Closed,
+    bind: &Bind,
 ) -> Result<TokioIo<TcpStream>, BoxError> {
     let order = interleaved(addrs);
     if order.is_empty() {
@@ -408,7 +518,7 @@ async fn dial_direct(
     }
     // The whole dial shares the request's budget, so a slow first attempt does not stop the last
     // address from being tried; no attempt carries a timeout of its own.
-    match tokio::time::timeout(budget, staggered(order, closed)).await {
+    match tokio::time::timeout(budget, staggered(order, closed, bind)).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -459,8 +569,10 @@ fn interleaved(addrs: &[SocketAddr]) -> VecDeque<SocketAddr> {
 }
 
 /// Starts one attempt on `addr`: the flag is read, the connect recorded and the dial made in the
-/// same step, so nothing can slip a replaced stack's dial between them (N1).
-fn dial_one(addr: SocketAddr, closed: Closed) -> Dial {
+/// same step, so nothing can slip a replaced stack's dial between them (N1). The dial leaves from
+/// `bind`'s address of `addr`'s family, through [`fbt_net::tcp::connect`], which records the
+/// connect right before it is made (and records nothing for a family it refuses).
+fn dial_one(addr: SocketAddr, closed: Closed, bind: Bind) -> Dial {
     Box::pin(async move {
         // (tests) A dial a test holds open, *before* the flag is read so that a test's ordering
         // matches the production one: nothing stands between the check and the dial.
@@ -471,21 +583,27 @@ fn dial_one(addr: SocketAddr, closed: Closed) -> Dial {
         if closed.is_set() {
             return Err(closed.refuse());
         }
-        // audit: recorded here, in the same step as the dial, so a direct dial by name or by
-        // literal is visible to the outbound audit (a lookup records the name alone, and this
-        // connector dials the answers itself).
-        audit::record(audit::Outbound::TcpConnect(addr));
         // (tests) An attempt a test holds open *inside* the connect: it already passed its
-        // closed check and recorded its connect, so a test can replace the stack while the
-        // dial is in flight and see what the rest of the staggered attempts do (N1). The
-        // release fails the attempt, as a blackholed route would end it.
+        // closed check and its connect is recorded as the helper would, so a test can replace
+        // the stack while the dial is in flight and see what the rest of the staggered attempts
+        // do (N1). The release fails the attempt, as a blackholed route would end it.
         #[cfg(test)]
         if let Some(gate) = take_hang_gate(addr) {
+            audit::record(audit::Outbound::TcpConnect(addr));
             gate.park().await;
             return Err(io::Error::other("hung connect released").into());
         }
-        // audit: recorded above, same step as the dial (N1); the test hook between them compiles out
-        TcpStream::connect(addr).await.map_err(Into::into)
+        // The dial and its record, in the same step (N1): by name or by literal, successful or
+        // not, every direct dial is visible to the outbound audit.
+        // A dial still in flight when the stack is replaced (a SYN being retransmitted) stops
+        // there and drops its socket.
+        match closed
+            .or_closed(fbt_net::tcp::connect(addr, bind.as_deref()))
+            .await
+        {
+            Some(r) => r.map_err(Into::into),
+            None => Err(closed.refuse()),
+        }
     })
 }
 
@@ -496,6 +614,7 @@ fn dial_one(addr: SocketAddr, closed: Closed) -> Dial {
 async fn staggered(
     mut pending: VecDeque<SocketAddr>,
     closed: &Closed,
+    bind: &Bind,
 ) -> Result<TokioIo<TcpStream>, BoxError> {
     let mut in_flight: Vec<Dial> = Vec::new();
     let mut last: Option<BoxError> = None;
@@ -517,7 +636,7 @@ async fn staggered(
                     break;
                 }
                 if let Some(addr) = pending.pop_front() {
-                    in_flight.push(dial_one(addr, closed.clone()));
+                    in_flight.push(dial_one(addr, closed.clone(), bind.clone()));
                     next = Some(tokio::time::Instant::now() + STAGGER);
                 }
             }

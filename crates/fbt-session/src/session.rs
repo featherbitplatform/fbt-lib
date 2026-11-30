@@ -1,7 +1,7 @@
 //! The session: torrent registry, peer listener, events and limits.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -23,12 +23,13 @@ use crate::disk::DiskPool;
 use crate::error::SessionError;
 use crate::event::{Event, EventMask, EventStream, ExternalIpSource, ProxyState};
 use crate::listener::ListenerState;
-use crate::net::{ExternalIp, ListenError, spawn_lsd_task, spawn_nat_task};
+use crate::net::{ExternalIp, ListenError, Prebound, prebind, spawn_lsd_task, spawn_nat_task};
 use crate::netstack::NetStack;
+use crate::peer::conn::PeerLife;
 use crate::proxy_health::{ProxyHealth, build_failed_state, classify, spawn as spawn_proxy_health};
 use crate::queue::{QueueEntry, QueueSettings, is_slow, plan, running_since};
 use crate::resume::{ResumeError, ResumeState, SessionState, decode_resume};
-use crate::settings::{NetworkSettings, Settings};
+use crate::settings::{ConnectionSettings, DiskSettings, NetworkSettings, SeedLimits, Settings};
 use crate::status::TorrentStatus;
 use crate::storage::cache::{CacheBudget, CacheStats};
 use crate::storage::{FsStorage, Storage};
@@ -239,6 +240,17 @@ pub(crate) struct Shared {
     pub queue: Mutex<QueueSettings>,
     /// Wakes the queue scheduler for a pass now.
     pub queue_dirty: Notify,
+    /// The seeding limits ([`Session::set_seed_limits`]).
+    pub seed_limits: Mutex<SeedLimits>,
+    /// The connection limits, the encryption policy and the PEX switch
+    /// ([`Session::set_connection_settings`]).
+    pub connection: Mutex<ConnectionSettings>,
+    /// The disk settings ([`Session::set_disk_settings`]).
+    pub disk_settings: Mutex<DiskSettings>,
+    /// The peer tasks' shared lifetime handles: the count of tasks whose
+    /// connection (or dial) is still open, and the signal that drops the
+    /// ones of older stacks at once (see [`PeerLife`]).
+    pub peer_life: PeerLife,
 }
 
 /// BEP 55 holepunch messages handled, over every torrent of the session.
@@ -279,6 +291,31 @@ impl Shared {
     /// generation.
     pub(crate) fn net_changed(&self) -> watch::Receiver<u64> {
         self.net_gen.subscribe()
+    }
+
+    /// Waits, at most `budget` in all, until no peer task holds a connection
+    /// of a stack older than `generation`. Called by a change of the bind
+    /// addresses after it closed every connection: half the wait for the
+    /// tasks to end on their own (a task blocked writing to a remote that
+    /// never reads does not see its close command), then those still open
+    /// are dropped at once ([`PeerLife::kill_below`]) and the rest of the
+    /// budget waits for them. Returns either way.
+    pub(crate) async fn wait_peer_tasks_closed(
+        &self,
+        generation: u64,
+        budget: std::time::Duration,
+    ) {
+        let mut open = self.peer_life.open.subscribe();
+        let polite = budget / 4 * 3;
+        if tokio::time::timeout(polite, open.wait_for(|n| *n == 0))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        self.peer_life.kill_below(generation);
+        let _ =
+            tokio::time::timeout(budget.saturating_sub(polite), open.wait_for(|n| *n == 0)).await;
     }
 
     /// Installs `stack` as the current one and announces its generation.
@@ -340,6 +377,30 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// The seeding limits' current value.
+    pub(crate) fn seed_limits(&self) -> SeedLimits {
+        *self
+            .seed_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection settings' current value.
+    pub(crate) fn connection_settings(&self) -> ConnectionSettings {
+        *self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The disk settings' current value.
+    pub(crate) fn disk_settings(&self) -> DiskSettings {
+        *self
+            .disk_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A `Shared` for unit tests of the torrent actors and the session helpers:
@@ -352,6 +413,9 @@ impl Shared {
         let (net_gen, _) = watch::channel(stack.generation);
         let proxy_health =
             ProxyHealth::new(ProxyState::NotSet, events.clone(), net_gen.subscribe());
+        let seed_limits = settings.seed_limits();
+        let connection = settings.connection();
+        let disk_settings = settings.disk();
         Arc::new(Shared {
             settings: Arc::new(settings),
             peer_id: PeerId::generate(),
@@ -371,6 +435,10 @@ impl Shared {
             bans: Mutex::new(BanList::default()),
             queue: Mutex::new(QueueSettings::default()),
             queue_dirty: Notify::new(),
+            seed_limits: Mutex::new(seed_limits),
+            connection: Mutex::new(connection),
+            disk_settings: Mutex::new(disk_settings),
+            peer_life: PeerLife::new(),
         })
     }
 }
@@ -463,7 +531,13 @@ pub(crate) struct SessionInner {
     /// Serialises [`rebuild`](Self::rebuild) and the teardown, so two
     /// runtime changes apply one after the other and one never races the
     /// shutdown.
-    change: tokio::sync::Mutex<()>,
+    pub(crate) change: tokio::sync::Mutex<()>,
+    /// Bumped by every network change, under [`change`](Self::change) and
+    /// before the closed stack is installed: the health task's probe in
+    /// flight (`proxy_health::probe_once`) waits on it beside its dial and
+    /// stops when it moves, so a probe of the previous value (an unbound
+    /// one, say) does not keep sending once a change has begun.
+    pub(crate) probe_cancel: watch::Sender<u64>,
     /// The DHT's state to hand to the next stack: the session's
     /// [`Settings::dht_state`] at first, then whatever the last stack's DHT
     /// gave up. Kept here (not in the settings) so a change that fails
@@ -792,18 +866,23 @@ impl SessionInner {
     /// (so two changes apply one after the other, and the shutdown never
     /// races one):
     ///
+    /// 0. With the listen addresses changed, bind the new ones strictly
+    ///    while the old stack still runs (the ones it holds itself wait for
+    ///    step 4): a failure returns before anything else happens.
     /// 1. Install a closed stack: from here no new dial, announce, web seed
     ///    request or datagram read uses the old one.
     /// 2. Shut the old stack down (its listeners, LSD, port mapping, DHT,
     ///    uTP and UDP sockets; the DHT's state is kept), dropping its
     ///    tracker client and connection pool.
-    /// 3. With the proxy changed, every torrent closes its peers, web seed
+    /// 3. With the proxy or the bind addresses changed, every torrent closes its peers, web seed
     ///    and tracker requests with
     ///    [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged),
     ///    awaited as
     ///    [`set_ip_filter`](Session::set_ip_filter) awaits `filter_changed`.
-    /// 4. Build the new stack for the next generation on the addresses the
-    ///    old one had bound (so the listen ports stay) and install it.
+    /// 4. Build the new stack for the next generation and install it: on
+    ///    the new listen addresses (with the endpoints step 0 bound) when
+    ///    they changed, else on the addresses the old one had bound (so the
+    ///    listen ports stay).
     /// 5. Every torrent re-announces to its trackers and the DHT at once.
     ///
     /// The proxy is classified under the lock (F2): a proxy that is down or
@@ -882,9 +961,11 @@ impl SessionInner {
             return Ok(false);
         }
         // With the proxy changed, every connection must be redialled through
-        // the new one; without it, only the connections still being
-        // established are closed (a connected TCP peer keeps running).
-        let close_tcp = close_tcp.unwrap_or(current.proxy != net.proxy);
+        // the new one; likewise with the bind addresses changed, since a
+        // connected socket stays on the address it was bound to. Without
+        // either, only the connections still being established are closed
+        // (a connected TCP peer keeps running).
+        let close_tcp = close_tcp.unwrap_or(current.proxy != net.proxy || current.bind != net.bind);
         let old = self.shared.net();
         // The closed stack gets a generation of its own, and the new stack
         // the one after: anything stamped on the closed stack (a dial or an
@@ -892,12 +973,73 @@ impl SessionInner {
         // generation and is closed.
         let closed_generation = old.generation + 1;
         let generation = closed_generation + 1;
-        // The addresses the old stack had bound, so a rebuild keeps the
-        // listen ports (a closed stack has none, so fall back to the
-        // settings: the retry after a failed change rebinds them).
-        let mut addrs = old.local_addrs.clone();
-        if addrs.is_empty() {
-            addrs = self.shared.settings.listen_addrs.clone();
+        // The listen addresses changed: the CONFIGURED values are compared
+        // (a port of 0 stays 0, so the same value is never a change however
+        // the OS picked; a different order of the same addresses is one).
+        // The health path re-applies the stored value, so it never gets
+        // here with a change and never pre-binds.
+        let listen_changed = current.listen_addrs != net.listen_addrs;
+        // The addresses for the new stack: the new ones on a change of them;
+        // else the addresses the old stack had bound, so a rebuild keeps the
+        // listen ports (a closed stack has none, so fall back to the stored
+        // value: the retry after a failed change rebinds it).
+        let addrs = if listen_changed {
+            net.listen_addrs.clone()
+        } else if old.local_addrs.is_empty() {
+            current.listen_addrs.clone()
+        } else {
+            old.local_addrs.clone()
+        };
+        // 0. A change of the listen addresses binds them first, while the
+        // old stack still runs: one address that cannot be bound in full
+        // fails the change right here, with nothing touched (the same
+        // sockets, the same stored settings, the same proxy health, no peer
+        // closed). Two exceptions. An address whose IP could not be bound at
+        // all on the running stack (a listen error that is not UDP-only: an
+        // interface or family this host does not have, as `[::]` without
+        // IPv6 in the default list) is bound tolerantly, as at the start,
+        // so such a host can still move its port; a port in use or refused
+        // ("permission denied") is still refused there, and if nothing
+        // binds at all the change is refused.
+        // And an address the running stack holds (an explicit port kept
+        // from the old list) cannot be bound beside it: it is bound after
+        // the old stack is shut down, as every rebuild does. The pre-bound
+        // endpoints are locals: every return below drops them, so no port
+        // stays taken by a change that did not apply.
+        let bound: Vec<Prebound> = if listen_changed {
+            let applied = net.effective();
+            let bind_udp = relay.is_none() && applied.proxy.kind == ProxyKind::None;
+            // The IPs that could not be bound at all: a UDP-only error is
+            // a problem with a port, not with the host.
+            let degraded: Vec<IpAddr> = old
+                .listen_errors
+                .iter()
+                .filter(|e| !e.udp_only)
+                .map(|e| e.addr.ip())
+                .collect();
+            prebind(
+                &probe,
+                &applied,
+                &addrs,
+                &old.local_addrs,
+                &degraded,
+                bind_udp,
+            )?
+        } else {
+            Vec::new()
+        };
+        if self.shared.is_shutdown() {
+            return Err(SessionError::Shutdown);
+        }
+        // The change is going ahead (validated, its addresses pre-bound): a
+        // health probe of the value stored until now stops here, dropping
+        // its socket (and any relay it took) rather than keep dialling, maybe
+        // unbound, while the new value applies (N1). A refused change never
+        // gets here, so it does not delay the probe of an unchanged value.
+        // The health path's own rebuild does not bump: it is the probe, and
+        // it holds the change lock, so no other change can be waiting on it.
+        if !require_same {
+            self.probe_cancel.send_modify(|g| *g = g.wrapping_add(1));
         }
         // 1. A closed stack first: nothing more uses the old one.
         self.shared
@@ -918,6 +1060,16 @@ impl SessionInner {
         // generations are closed at once (handshaking and dialling ones
         // included, through the generation they recorded).
         self.close_generation(generation, close_tcp).await;
+        // A change of the bind addresses does not return while a peer of
+        // the old addresses can still send: the closed tasks are awaited (a
+        // task blocked on a write the remote never reads does not see its
+        // close command, so those left are dropped at once), 2 s at most in
+        // all. Other changes keep today's behaviour.
+        if !require_same && current.bind != net.bind {
+            self.shared
+                .wait_peer_tasks_closed(generation, std::time::Duration::from_secs(2))
+                .await;
+        }
         // 4. Build the new stack and install it (unless the session is
         // shutting down: then nothing must stay open). The proxy is
         // classified here when the caller did not bring an association: a
@@ -927,10 +1079,11 @@ impl SessionInner {
             Some(assoc) => (ProxyState::Reachable, Some(assoc)),
             None => classify(&probe).await,
         };
-        let stack = match NetStack::build(
+        let stack = match NetStack::build_with(
             &self.shared.settings,
             &net,
             &addrs,
+            bound,
             kept_dht,
             generation,
             relay,
@@ -949,6 +1102,14 @@ impl SessionInner {
                 // health task probes the stored settings and rebuilds their
                 // stack, instead of the session sitting dead with the proxy
                 // still reported healthy and no retry ever (I1).
+                // A value with `bind` fails closed: it is stored even though
+                // its stack could not be built, so the retry above applies
+                // it, the bound value, and never the previous (perhaps
+                // unbound) one, which would send from addresses the caller
+                // has just ruled out.
+                if net.bind.is_some() {
+                    *self.network.write().unwrap_or_else(PoisonError::into_inner) = net.clone();
+                }
                 self.shared.proxy_health.set(build_failed_state(&e));
                 return Err(e);
             }
@@ -1051,11 +1212,14 @@ impl Session {
         // `max_peers_global` pending handshakes.
         let listener_state = Arc::new(ListenerState::new(settings.max_peers_global));
         let disk = DiskPool::new(settings.disk_threads, settings.max_active_checks);
-        let cache = Arc::new(CacheBudget::new(settings.cache_size));
+        let cache = Arc::new(CacheBudget::new(settings.disk().cache_size));
         let bandwidth = Arc::new(Bandwidth::new(&settings));
         bandwidth.spawn_rebalance();
         let external_ip = Arc::new(ExternalIp::new(events.clone()));
         let queue = Mutex::new(settings.queue.clone());
+        let seed_limits = Mutex::new(settings.seed_limits());
+        let connection = Mutex::new(settings.connection());
+        let disk_settings = Mutex::new(settings.disk());
         // Everything a session sends with lives in one stack, built here as
         // generation 1. The proxy is classified first (F2), so `build` knows
         // whether to bind UDP (a relay that came back) or nothing (a proxy
@@ -1088,6 +1252,10 @@ impl Session {
             bans: Mutex::new(BanList::default()),
             queue,
             queue_dirty: Notify::new(),
+            seed_limits,
+            connection,
+            disk_settings,
+            peer_life: PeerLife::new(),
         });
         let inner = Arc::new(SessionInner {
             shared: Arc::clone(&shared),
@@ -1096,6 +1264,7 @@ impl Session {
             registry: Mutex::new(Registry::default()),
             listeners: Mutex::new(Vec::new()),
             change: tokio::sync::Mutex::new(()),
+            probe_cancel: watch::channel(0).0,
             dht_state: Mutex::new(dht_state),
         });
         // The accept loops, LSD and port-mapping routers and the watchers,
@@ -1114,11 +1283,13 @@ impl Session {
     }
 
     /// The network settings as the caller set them
-    /// ([`network_settings`](Self::network_settings)): the stored switches,
-    /// which the applied stack may differ from (the session runs
-    /// [`NetworkSettings::effective`] of it: an HTTP proxy carrying peers
-    /// turns outgoing uTP off in the stack only, and a proxy-only value has
-    /// every bypass off there).
+    /// ([`network_settings`](Self::network_settings)): the stored switches
+    /// and listen addresses, which the applied stack may differ from (the
+    /// session runs [`NetworkSettings::effective`] of it: an HTTP proxy
+    /// carrying peers turns outgoing uTP off in the stack only, and a
+    /// proxy-only value has every bypass off there). The listen addresses
+    /// are the ones asked for, a port of 0 included;
+    /// [`local_addrs`](Self::local_addrs) has the ones bound.
     pub fn network_settings(&self) -> NetworkSettings {
         self.inner.network()
     }
@@ -1137,23 +1308,68 @@ impl Session {
         self.inner.shared.proxy_health.state()
     }
 
-    /// Replaces the session's network settings (the proxy and the network
-    /// switches) at runtime, without a restart and without any direct
-    /// connection in between: the change installs a closed stack first, tears
-    /// the old one down, closes the connections of older generations (all of
-    /// them with [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
-    /// when the proxy changed),
-    /// then builds and installs the new stack on the addresses the old one
-    /// had bound (so the listen ports stay) and re-announces every torrent.
+    /// Replaces the session's network settings (the proxy, the network
+    /// switches and the listen addresses) at runtime, without a restart and
+    /// without any direct connection in between: the change installs a
+    /// closed stack first, tears the old one down, closes the connections of
+    /// older generations (all of them with
+    /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
+    /// when the proxy changed), then builds and installs the new stack and
+    /// re-announces every torrent. With the listen addresses unchanged the
+    /// new stack binds the addresses the old one had bound, so the listen
+    /// ports stay.
+    ///
+    /// A different [`listen_addrs`](NetworkSettings::listen_addrs) (compared
+    /// as asked for: a port of 0 stays 0, and a different order of the same
+    /// addresses is a change) is bound before anything else happens, every
+    /// address in full (TCP and, where the session uses UDP, UDP on the same
+    /// port; a port of 0 picks a free one, as at the start). If any of them
+    /// cannot be bound the change fails with [`SessionError::Bind`] and the
+    /// session keeps running as it was: the same sockets, the same stored
+    /// settings, the same proxy state, no peer closed. Two exceptions. An
+    /// address whose IP could not be bound at all on the running session
+    /// (one of [`listen_errors`](Self::listen_errors) that is not
+    /// [`udp_only`](crate::ListenError::udp_only): an interface or address
+    /// family the host does not have, such as `[::]` on a host without
+    /// IPv6) is bound as at the start: a failure is reported in
+    /// `listen_errors` again and does not fail the change, unless it is a
+    /// port in use or a permission denied (a problem with the port, not the
+    /// host: refused as anywhere else) or no address binds at all (then the
+    /// change fails with [`SessionError::Bind`] and nothing changes). And an address kept
+    /// from the old list with an explicit port, or overlapping one the
+    /// running session listens on (a wildcard and a specific address on the
+    /// same port), can only be bound once the old sockets are closed, as an
+    /// unchanged one is: a failure there is reported in `listen_errors`, and
+    /// if nothing binds at all the change takes the closed-stack path
+    /// described below. On success the old sockets close,
+    /// [`local_addrs`](Self::local_addrs) returns the new bound addresses,
+    /// the UPnP and NAT-PMP mappings move to the new port (the old ones are
+    /// removed), and every torrent announces the new port to its trackers
+    /// and the DHT. Connected TCP peers stay connected. What a port change
+    /// cannot keep: uTP connections (their UDP socket is replaced) are closed
+    /// with [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
+    /// and may be redialled, as on every rebuild; the DHT node restarts on
+    /// the new port with its routing state restored; and a peer already
+    /// connected keeps the old port in what it was told (the extension
+    /// handshake is not sent again).
+    ///
     /// The proxy is classified for the new stack (F2), so a proxy that is
     /// down or will not relay UDP does not fail the change; the new state is
     /// reported through [`proxy_state`](Self::proxy_state) and, when it
     /// differs, [`Event::ProxyStateChanged`].
     ///
+    /// `net` replaces the whole value, listen addresses included: start
+    /// from [`network_settings`](Self::network_settings) and change what you
+    /// need. [`NetworkSettings::default`] (or a value deserialised from a
+    /// payload without `listen_addrs`) carries the default listen
+    /// addresses, so passing it moves the listeners there.
+    ///
     /// Fails with [`SessionError::InvalidSettings`] (the proxy's own
-    /// [`validate`](fbt_net::proxy::ProxyConfig::validate), or a switch
-    /// combination the session cannot work with) and with
-    /// [`SessionError::Shutdown`] once the session has shut down. Setting a
+    /// [`validate`](fbt_net::proxy::ProxyConfig::validate), an empty or
+    /// repeated listen address, as for [`Settings::listen_addrs`], or a
+    /// switch combination the session cannot work with), with
+    /// [`SessionError::Bind`] for a new listen address that cannot be bound,
+    /// and with [`SessionError::Shutdown`] once the session has shut down. Setting a
     /// value equal to the current one is a no-op.
     ///
     /// A change that fails while building the new stack (a listen address
@@ -1165,11 +1381,46 @@ impl Session {
     /// task probes the previous value again with its backoff and rebuilds the
     /// stack from it (with the previous proxy's relay where there is one):
     /// the session comes back on its own, without another change.
+    ///
+    /// The exception is a value with [`bind`](NetworkSettings::bind) set: it
+    /// fails closed. When such a change fails after the closed stack is
+    /// installed (a SOCKS5 relay of a family `bind` has no address for, say),
+    /// the change still returns the error, but the value asked for is stored
+    /// ([`network_settings`](Self::network_settings) returns it) and the
+    /// session stays on the closed stack; the health task retries the bound
+    /// value, never the previous one, so a session asked to bind never goes
+    /// back to unbound traffic by itself. A failure before the closed stack
+    /// is installed (validation, a new listen address that cannot be bound)
+    /// still changes nothing.
+    ///
+    /// What a call that sets or changes `bind` guarantees once it returns:
+    /// the session opens no connection and hands no more data to a socket
+    /// bound elsewhere. Before returning it closes every connection and
+    /// awaits the end of their tasks (2 s at most in all; those still open
+    /// then, such as one blocked writing to a remote that never reads, are
+    /// dropped), and stops the old stack's tracker and web seed requests and
+    /// any proxy probe in flight. Data already handed to the operating
+    /// system before the call (a socket's send buffer) may still be
+    /// transmitted from the old address while that socket closes, and its
+    /// closing packets follow (idle pooled HTTP connections among them). A
+    /// change from unbound to bound shuts the old stack down first, which
+    /// removes its UPnP and NAT-PMP port mappings and sends its LSD goodbye
+    /// from the default interface, bounded at 2 s; a session that was
+    /// already bound never runs these.
     pub async fn set_network_settings(&self, net: NetworkSettings) -> Result<(), SessionError> {
         if self.inner.shared.is_shutdown() {
             return Err(SessionError::Shutdown);
         }
         self.inner.rebuild(net).await
+    }
+
+    /// Peer tasks whose connection (or dial) is still open, across every
+    /// torrent. Internal (tests observe that a change of the bind addresses
+    /// has ended the old connections when it returns); not part of the
+    /// stable API.
+    #[doc(hidden)]
+    pub fn open_peer_tasks(&self) -> usize {
+        *self.inner.shared.peer_life.open.borrow()
     }
 
     /// The generation of the network stack installed now: it increments by
@@ -1339,8 +1590,9 @@ impl Session {
             .map_err(dht_error)
     }
 
-    /// Bytes held by the write-back cache of every torrent, against
-    /// [`Settings::cache_size`].
+    /// Bytes held by the write-back cache of every torrent, against the
+    /// current limit ([`Settings::cache_size`] as set at startup or by the
+    /// last [`set_disk_settings`](Self::set_disk_settings)).
     pub fn cache_stats(&self) -> CacheStats {
         self.inner.shared.cache.stats()
     }
@@ -1362,6 +1614,180 @@ impl Session {
     /// [`set_queue_settings`](Self::set_queue_settings).
     pub fn queue_settings(&self) -> QueueSettings {
         self.inner.shared.queue_settings()
+    }
+
+    /// Replaces the seeding limits ([`Settings::seed_ratio_limit`],
+    /// [`Settings::seed_time_limit`]). The new limits are used from the next
+    /// status tick of each torrent, and a torrent an earlier limit already
+    /// stopped stays stopped. An idle seeding torrent with no peers ticks
+    /// only every [`Settings::idle_status_interval`] (5 s by default), so
+    /// it may take up to that long to notice a change. Fails with
+    /// [`SessionError::InvalidSettings`] for a ratio that is not finite or
+    /// is negative.
+    pub fn set_seed_limits(&self, limits: SeedLimits) -> Result<(), SessionError> {
+        limits.validate().map_err(SessionError::InvalidSettings)?;
+        let shared = &self.inner.shared;
+        *shared
+            .seed_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limits;
+        Ok(())
+    }
+
+    /// The seeding limits: [`Settings::seed_ratio_limit`] and
+    /// [`Settings::seed_time_limit`], or the last
+    /// [`set_seed_limits`](Self::set_seed_limits).
+    pub fn seed_limits(&self) -> SeedLimits {
+        self.inner.shared.seed_limits()
+    }
+
+    /// Replaces the session's connection limits, encryption policy and PEX
+    /// switch at runtime, without a restart. The new value is used by every
+    /// handshake started after this returns, and by every dial and
+    /// admission that reads the limits; a torrent over a lowered per-torrent
+    /// or global limit closes the excess peers (reported with
+    /// [`DisconnectReason::SettingsChanged`](crate::DisconnectReason::SettingsChanged)),
+    /// a peer whose connection the new encryption policy refuses is closed
+    /// the same way, and the listener's pending-handshake semaphore follows
+    /// the new global limit. Returns once every torrent has told the peers
+    /// it closes to close: the setter waits for each torrent's
+    /// acknowledgement, as [`set_network_settings`](Self::set_network_settings)
+    /// does, with no timeout (a torrent busy with a long command delays it).
+    /// A torrent added while the change is in progress sees the new value.
+    /// Changes are applied one at a time: a second call waits for the
+    /// first.
+    ///
+    /// Peers still in their handshake count against the limits and are
+    /// closed first; one whose handshake ends under a policy that refuses
+    /// it is closed then. Over a lowered limit, the global budget is split
+    /// in queue order (earlier torrents keep their peers first); inside one
+    /// torrent a peer that is not a seed is closed before a seed while the
+    /// torrent is still downloading, and among equals the one connected
+    /// most recently goes first. The "seed last" rule applies inside one
+    /// torrent only.
+    ///
+    /// Setting the value already in effect does nothing: no command, no
+    /// disconnect. Fails with [`SessionError::InvalidSettings`] for a zero
+    /// limit, and with [`SessionError::Shutdown`] once the session is
+    /// shutting down.
+    pub async fn set_connection_settings(&self, c: ConnectionSettings) -> Result<(), SessionError> {
+        c.validate().map_err(SessionError::InvalidSettings)?;
+        // The change lock (a tokio mutex, held across the awaits below):
+        // two setters never interleave, and a change never races
+        // `rebuild` or the teardown. The std lock on the value itself is
+        // only held for the copy and the write, never across an await.
+        let _guard = self.inner.change.lock().await;
+        let shared = &self.inner.shared;
+        if shared.is_shutdown() {
+            return Err(SessionError::Shutdown);
+        }
+        // Both decisions are made under the lock, against the value stored
+        // now: a concurrent change may have applied since the caller read it.
+        let current = shared.connection_settings();
+        if current == c {
+            return Ok(());
+        }
+        *shared
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = c;
+        self.inner
+            .listener_state
+            .set_pending_limit(c.max_peers_global);
+        // The global limit is the session's to spend: each torrent is told
+        // how many peers it may keep, and the actors close the rest.
+        let keep = self
+            .keep_counts(c.max_peers_global, c.max_peers_per_torrent)
+            .await;
+        for (handle, keep) in keep {
+            let _ = handle.connection_settings_changed(keep).await;
+        }
+        Ok(())
+    }
+
+    /// The connection settings: [`Settings::max_peers_global`],
+    /// [`Settings::max_peers_per_torrent`], [`Settings::encryption`] and
+    /// [`Settings::pex_enabled`], or the last
+    /// [`set_connection_settings`](Self::set_connection_settings).
+    pub fn connection_settings(&self) -> ConnectionSettings {
+        self.inner.shared.connection_settings()
+    }
+
+    /// Replaces the disk settings ([`Settings::cache_size`],
+    /// [`Settings::allocation`], [`Settings::recheck_on_completion`]) on the
+    /// running session. A smaller cache size writes every dirty piece
+    /// before this returns (a torrent's actor is told to flush); a larger
+    /// or equal size leaves them alone. The allocation mode applies to
+    /// torrents added after the change; the recheck switch is read when a
+    /// completion flush lands. Setting the value already in effect does
+    /// nothing: no command, no flush. Fails with
+    /// [`SessionError::Shutdown`] once the session is shutting down.
+    ///
+    /// This waits for each torrent's acknowledgement: a torrent in the
+    /// middle of a storage move defers the command, and answers when the
+    /// move ends (no timeout).
+    pub async fn set_disk_settings(&self, d: DiskSettings) -> Result<(), SessionError> {
+        let _guard = self.inner.change.lock().await;
+        let shared = &self.inner.shared;
+        if shared.is_shutdown() {
+            return Err(SessionError::Shutdown);
+        }
+        // Both decisions are made under the lock, against the value stored
+        // now: a concurrent change may have applied since the caller read it.
+        let current = shared.disk_settings();
+        if current == d {
+            return Ok(());
+        }
+        *shared
+            .disk_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = d;
+        let shrinking = d.cache_size < current.cache_size;
+        shared.cache.set_limit(d.cache_size);
+        // A smaller size flushes down: each torrent's actor is told to
+        // flush its dirty pieces, and the setter waits for every one.
+        if shrinking {
+            for h in self.torrents() {
+                let _ = h.disk_settings_changed().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The disk settings: [`Settings::cache_size`], [`Settings::allocation`]
+    /// and [`Settings::recheck_on_completion`], or the last
+    /// [`set_disk_settings`](Self::set_disk_settings).
+    pub fn disk_settings(&self) -> DiskSettings {
+        self.inner.shared.disk_settings()
+    }
+
+    /// The number of peers each torrent may keep under the global limit, in
+    /// queue order: the smaller of its own peer count, the per-torrent
+    /// limit and the room left; `usize::MAX` for every torrent when the
+    /// session is within the global limit (only the per-torrent limit then
+    /// applies, and a torrent that gains a peer before it handles the
+    /// command is not cut to an older count). The count comes from the
+    /// actor, not the cached snapshot: a snapshot can be up to one status
+    /// interval stale, and a stale count must not close a peer that the
+    /// limit never exceeded. Connections in their handshake count.
+    async fn keep_counts(&self, global: usize, per_torrent: usize) -> Vec<(TorrentHandle, usize)> {
+        let mut counts = Vec::new();
+        for h in self.torrents() {
+            let n = h.peer_count().await;
+            counts.push((h, n));
+        }
+        let total: usize = counts.iter().map(|(_, n)| *n).sum();
+        if total <= global {
+            return counts.into_iter().map(|(h, _)| (h, usize::MAX)).collect();
+        }
+        let mut remaining = global;
+        let mut out = Vec::new();
+        for (h, n) in counts {
+            let keep = n.min(per_torrent).min(remaining);
+            out.push((h, keep));
+            remaining = remaining.saturating_sub(keep);
+        }
+        out
     }
 
     /// The session-wide rate limit: [`Settings::rate_limit`], or the last
@@ -1455,8 +1881,11 @@ impl Session {
     }
 
     /// The addresses the peer listeners are bound to, in
-    /// [`Settings::listen_addrs`] order, without the ones that failed. A
-    /// runtime change rebinds the same addresses, so the ports stay.
+    /// [`NetworkSettings::listen_addrs`] order (as set at the start or by
+    /// [`set_network_settings`](Self::set_network_settings)), without the
+    /// ones that failed, with the port the OS picked where the setting asked
+    /// for 0. A runtime change that keeps the listen addresses rebinds the
+    /// same ports; one that changes them binds the new ones.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.inner.shared.net().local_addrs.clone()
     }
