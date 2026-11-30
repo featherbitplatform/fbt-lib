@@ -225,14 +225,26 @@ impl Drop for Sock {
 }
 
 impl Sock {
-    fn bind(v6: bool) -> std::io::Result<Sock> {
-        let std_sock = if v6 {
-            // audit: outbound on this socket is recorded in Endpoint::send
-            std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?
-        } else {
-            // audit: outbound on this socket is recorded in Endpoint::send
-            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
+    /// A socket of the family `v6` says, on a free port of the unspecified address, or of the
+    /// address of that family in `bind` when it is set. A `bind` with no address of the family
+    /// opens no socket at all: [`AddrNotAvailable`](std::io::ErrorKind::AddrNotAvailable).
+    fn bind(v6: bool, bind: Option<&[IpAddr]>) -> std::io::Result<Sock> {
+        let ip: IpAddr = match bind {
+            None if v6 => Ipv6Addr::UNSPECIFIED.into(),
+            None => Ipv4Addr::UNSPECIFIED.into(),
+            Some(addrs) => addrs
+                .iter()
+                .copied()
+                .find(|a| a.is_ipv6() == v6)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "no local address of this family to send UDP tracker requests from",
+                    )
+                })?,
         };
+        // audit: outbound on this socket is recorded in Endpoint::send
+        let std_sock = std::net::UdpSocket::bind((ip, 0))?;
         std_sock.set_nonblocking(true)?;
         // audit: outbound on this socket is recorded in Endpoint::send
         let socket = Arc::new(UdpSocket::from_std(std_sock)?);
@@ -357,6 +369,8 @@ pub(crate) struct UdpClient {
     shared_pending: Pending,
     conns: Mutex<ConnCache>,
     route: Route,
+    /// The local addresses an own socket is bound to (see [`TrackerConfig::bind`]).
+    bind: Option<Vec<IpAddr>>,
 }
 
 /// How announces leave, as the proxy settings decide.
@@ -490,7 +504,8 @@ impl UdpClient {
     }
 
     /// Sends through the shared socket of each family; a family without one
-    /// binds its own socket lazily. Through a SOCKS5 `proxy` every announce
+    /// binds its own socket lazily (on the address of that family in
+    /// `cfg.bind` when it is set, and none at all when it has none). Through a SOCKS5 `proxy` every announce
     /// takes the first shared socket (the relayed one) and none is bound;
     /// through an HTTP proxy with `proxy_trackers` announces fail with
     /// [`TrackerError::ProxyUnsupported`]. A `proxy_only` session announces
@@ -523,6 +538,7 @@ impl UdpClient {
             v6: OnceCell::new(),
             conns: Mutex::new(ConnCache::new()),
             route: Route::of(proxy),
+            bind: cfg.bind.clone(),
         }
     }
 
@@ -655,12 +671,12 @@ impl UdpClient {
             Some(s) => Endpoint::Shared(s, &self.shared_pending),
             None if ipv6 => Endpoint::Own(
                 self.v6
-                    .get_or_try_init(|| async { Sock::bind(true) })
+                    .get_or_try_init(|| async { Sock::bind(true, self.bind.as_deref()) })
                     .await?,
             ),
             None => Endpoint::Own(
                 self.v4
-                    .get_or_try_init(|| async { Sock::bind(false) })
+                    .get_or_try_init(|| async { Sock::bind(false, self.bind.as_deref()) })
                     .await?,
             ),
         };

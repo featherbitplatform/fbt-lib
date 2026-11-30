@@ -5,9 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use fbt_core::audit;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 /// The most bytes accepted from a device in one response: head plus framed body.
 pub const MAX_HTTP_RESPONSE: usize = 65_536;
@@ -378,8 +376,10 @@ pub async fn request_with_timeout(
 }
 
 async fn exchange(req: &HttpRequest<'_>) -> Result<(HttpResponse, SocketAddr), HttpError> {
-    audit::record(audit::Outbound::TcpConnect(req.host));
-    let mut stream = TcpStream::connect(req.host).await?;
+    // Through the one outgoing TCP dial, which records the connect. Unbound:
+    // UPnP talks to the router on the default interface, and a session bound
+    // to local addresses runs no UPnP at all (`NetworkSettings::effective`).
+    let mut stream = crate::tcp::connect(req.host, None).await?;
     let local = stream.local_addr()?;
     stream.write_all(&req.to_bytes()).await?;
     let mut raw: Vec<u8> = Vec::new();

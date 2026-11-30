@@ -77,7 +77,10 @@ pub(crate) struct Endpoint {
 /// fails is skipped; one whose UDP bind fails keeps TCP only. Both are
 /// reported as [`ListenError`]s. Without `udp` (a SOCKS5 relay carries all
 /// UDP) only TCP is bound. The endpoints come back in `addrs` order. Fails
-/// with the first error when nothing binds.
+/// with the first error when nothing binds, unless `addrs` is empty: only a
+/// session bound to local addresses ([`Settings::bind`]) may have no listen
+/// address, and it then gets a stack with no listener, which is not an
+/// error.
 pub(crate) fn bind_all(
     settings: &Settings,
     net: &NetworkSettings,
@@ -126,7 +129,7 @@ pub(crate) fn bind_all(
             }
         }
     }
-    if endpoints.is_empty() {
+    if endpoints.is_empty() && !addrs.is_empty() {
         let e = first.unwrap_or_else(|| io::Error::other("no listen address"));
         return Err(SessionError::Bind(e));
     }
@@ -173,7 +176,9 @@ pub(crate) enum Prebound {
 ///   the address and keeping the OS error's kind.
 ///
 /// The call also fails with [`SessionError::Bind`] when nothing would be
-/// listening: no address bound and none left for later. On every failure
+/// listening: no address bound and none left for later. An empty `addrs`
+/// (a session bound to local addresses that listens on nothing, see
+/// [`Settings::bind`]) binds nothing and is not an error. On every failure
 /// the endpoints bound so far are dropped, which closes their sockets.
 pub(crate) fn prebind(
     settings: &Settings,
@@ -233,7 +238,7 @@ pub(crate) fn prebind(
         warn!(%addr, error = %failed, "cannot bind the new listen address; the change is refused");
         return Err(SessionError::Bind(naming(addr, &failed)));
     }
-    if out.iter().all(|p| matches!(p, Prebound::Failed(..))) {
+    if !out.is_empty() && out.iter().all(|p| matches!(p, Prebound::Failed(..))) {
         let e = out
             .iter()
             .find_map(|p| match p {

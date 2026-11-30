@@ -5,6 +5,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -19,7 +20,7 @@ use fbt_net::proxy::{ProxyConfig, ProxyError, ProxyKind};
 
 #[cfg(test)]
 use crate::connector::StubResolver;
-use crate::connector::{Closed, ProxyConnector, Refused, Resolution, without_brackets};
+use crate::connector::{Bind, Closed, ProxyConnector, Refused, Resolution, without_brackets};
 use crate::tls::{self, Connector};
 use crate::types::{MAX_TRACKER_ID_BYTES, MIN_INTERVAL, bounded_text};
 use crate::urlencode::url_encode_bytes;
@@ -190,6 +191,8 @@ impl HttpClient {
     ) -> Result<HttpClient, TrackerError> {
         let active = proxy.filter(|p| p.kind != ProxyKind::None);
         let closed = Closed::new();
+        // Every connection of every client leaves from `cfg.bind` (the proxy dial included).
+        let bind: Bind = cfg.bind.as_deref().map(Arc::from);
         let client = |use_proxy: bool, deny_internal: bool| -> Result<_, TrackerError> {
             let c = ProxyConnector::new(
                 active.filter(|_| use_proxy),
@@ -197,7 +200,8 @@ impl HttpClient {
                 deny_internal,
                 where_to_look.clone(),
                 closed.clone(),
-            );
+            )
+            .with_bind(bind.clone());
             Ok(Client::builder(TokioExecutor::new()).build(tls::build_connector(c)?))
         };
         let seeds_proxied = active.is_some_and(|p| p.proxy_peers);

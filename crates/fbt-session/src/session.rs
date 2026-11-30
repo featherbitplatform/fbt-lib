@@ -837,7 +837,7 @@ impl SessionInner {
     /// 2. Shut the old stack down (its listeners, LSD, port mapping, DHT,
     ///    uTP and UDP sockets; the DHT's state is kept), dropping its
     ///    tracker client and connection pool.
-    /// 3. With the proxy changed, every torrent closes its peers, web seed
+    /// 3. With the proxy or the bind addresses changed, every torrent closes its peers, web seed
     ///    and tracker requests with
     ///    [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged),
     ///    awaited as
@@ -924,9 +924,11 @@ impl SessionInner {
             return Ok(false);
         }
         // With the proxy changed, every connection must be redialled through
-        // the new one; without it, only the connections still being
-        // established are closed (a connected TCP peer keeps running).
-        let close_tcp = close_tcp.unwrap_or(current.proxy != net.proxy);
+        // the new one; likewise with the bind addresses changed, since a
+        // connected socket stays on the address it was bound to. Without
+        // either, only the connections still being established are closed
+        // (a connected TCP peer keeps running).
+        let close_tcp = close_tcp.unwrap_or(current.proxy != net.proxy || current.bind != net.bind);
         let old = self.shared.net();
         // The closed stack gets a generation of its own, and the new stack
         // the one after: anything stamped on the closed stack (a dial or an

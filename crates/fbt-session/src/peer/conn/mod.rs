@@ -21,20 +21,18 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fbt_core::audit;
 use fbt_core::{BLOCK_SIZE, Bitfield, BlockRef, PeerId, PieceLayout};
-use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp};
+use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp_from};
 use fbt_utp::{UtpError, UtpSocket};
 use fbt_wire::{
     CryptoMethods, Handshake, HandshakeError, MseStream, Reserved, WireError, initiate,
     read_handshake, write_handshake,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -123,6 +121,11 @@ pub(crate) struct PeerCtx {
     /// peers through (or none); `proxy_peers` and `kind` decide whether a
     /// TCP dial goes through it.
     pub proxy: ProxyConfig,
+    /// The local addresses [`net_generation`](Self::net_generation)'s stack
+    /// dials from ([`NetworkSettings::bind`](crate::NetworkSettings::bind)):
+    /// every TCP dial, to the peer or to the proxy, leaves from the address
+    /// of its family, and a family without one is not dialled.
+    pub bind: Option<Vec<IpAddr>>,
     /// The session's proxy health: a proxied dial reports what it saw, so a
     /// proxy that is down or refuses login is noticed from a peer dial too.
     pub health: Arc<ProxyHealth>,
@@ -262,10 +265,11 @@ async fn connect(
     match transport {
         Transport::Tcp if proxied(&ctx.proxy) => {
             // The proxy dial, negotiation and reply share the timeout.
-            match connect_tcp(
+            match connect_tcp_from(
                 &ctx.proxy,
                 ProxyTarget::Addr(addr),
                 settings.connect_timeout,
+                ctx.bind.as_deref(),
             )
             .await
             {
@@ -287,11 +291,12 @@ async fn connect(
             }
         }
         Transport::Tcp => {
-            // The one direct TCP dial the session makes for a peer: recorded
-            // where it leaves the host (the proxied arm records the proxy's
-            // address instead).
-            audit::record(audit::Outbound::TcpConnect(addr));
-            match timeout(settings.connect_timeout, TcpStream::connect(addr)).await {
+            // The one direct TCP dial the session makes for a peer, from the
+            // stack's bind address of its family: the helper records it where
+            // it leaves the host (the proxied arm records the proxy's address
+            // instead), and records nothing for a family it does not dial.
+            let dial = fbt_net::tcp::connect(addr, ctx.bind.as_deref());
+            match timeout(settings.connect_timeout, dial).await {
                 Ok(Ok(s)) => Ok(PeerTransport::Tcp(s)),
                 Ok(Err(e)) => Err((io(e.to_string()), true)),
                 Err(_) => Err((io("connect timed out".to_owned()), true)),

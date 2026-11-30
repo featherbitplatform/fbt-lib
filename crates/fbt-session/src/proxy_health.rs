@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use fbt_net::proxy::{
-    ProxyConfig, ProxyError, ProxyKind, Socks5Udp, probe, udp_associate, udp_not_relayed,
+    ProxyConfig, ProxyError, ProxyKind, Socks5Udp, probe_from, udp_associate_from, udp_not_relayed,
 };
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -104,13 +104,13 @@ pub(crate) async fn classify(settings: &Settings) -> (ProxyState, Option<Socks5U
         return (ProxyState::NotSet, None);
     }
     if relays_udp(proxy) {
-        match udp_associate(proxy, settings.connect_timeout).await {
+        match udp_associate_from(proxy, settings.connect_timeout, effective.bind.as_deref()).await {
             Ok(assoc) => (ProxyState::Reachable, Some(assoc)),
             Err(e) if udp_not_relayed(&e) => (ProxyState::UdpNotRelayed, None),
             Err(e) => (state_of(&e), None),
         }
     } else {
-        match probe(proxy, settings.connect_timeout).await {
+        match probe_from(proxy, settings.connect_timeout, effective.bind.as_deref()).await {
             Ok(()) => (ProxyState::Reachable, None),
             Err(e) => (state_of(&e), None),
         }

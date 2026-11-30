@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use fbt_core::audit;
 use fbt_net::addr::is_internal;
-use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp};
+use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp_from};
 use hyper::Uri;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
@@ -198,6 +198,8 @@ pub(crate) enum ProxyConnector {
         timeout: Duration,
         /// Read before the lookup and before every dial: a replaced stack dials nothing (N1).
         closed: Closed,
+        /// The local addresses every dial leaves from (see [`fbt_net::tcp::connect`]).
+        bind: Bind,
     },
     /// Through `proxy`, the whole exchange bounded by `timeout`. With `guard`, a host name is
     /// resolved and judged here when the proxy would not resolve it, so the address the proxy
@@ -214,8 +216,14 @@ pub(crate) enum ProxyConnector {
         where_to_look: Resolution,
         /// Read before any record or dial: a replaced stack resolves and dials nothing (N3).
         closed: Closed,
+        /// The local addresses the dial to the proxy leaves from.
+        bind: Bind,
     },
 }
+
+/// The local addresses a connector's dials leave from: `None` lets the OS pick, `Some` binds
+/// every dial to the address of the destination's family (see [`fbt_net::tcp::connect`]).
+pub(crate) type Bind = Option<Arc<[IpAddr]>>;
 
 impl ProxyConnector {
     /// A direct connector, or one through `proxy` when it names a proxy. `deny_internal`:
@@ -237,14 +245,26 @@ impl ProxyConnector {
                 guard: deny_internal,
                 where_to_look,
                 closed,
+                bind: None,
             },
             _ => ProxyConnector::Direct {
                 where_to_look,
                 deny_internal,
                 timeout,
                 closed,
+                bind: None,
             },
         }
+    }
+
+    /// This connector with its dials leaving from `bind` (see [`Bind`]).
+    pub(crate) fn with_bind(mut self, bind: Bind) -> ProxyConnector {
+        match &mut self {
+            ProxyConnector::Direct { bind: b, .. } | ProxyConnector::Proxied { bind: b, .. } => {
+                *b = bind;
+            }
+        }
+        self
     }
 }
 
@@ -282,12 +302,14 @@ impl tower_service::Service<Uri> for ProxyConnector {
                 deny_internal,
                 timeout,
                 closed,
+                bind,
             } => {
-                let (where_to_look, deny_internal, timeout, closed) = (
+                let (where_to_look, deny_internal, timeout, closed, bind) = (
                     where_to_look.clone(),
                     *deny_internal,
                     *timeout,
                     closed.clone(),
+                    bind.clone(),
                 );
                 Box::pin(async move {
                     // Read when this future is polled, which for a connect the pool started
@@ -323,7 +345,7 @@ impl tower_service::Service<Uri> for ProxyConnector {
                             addr.set_port(port);
                         }
                     }
-                    dial_direct(&addrs, timeout, &closed).await
+                    dial_direct(&addrs, timeout, &closed, &bind).await
                 })
             }
             ProxyConnector::Proxied {
@@ -332,13 +354,15 @@ impl tower_service::Service<Uri> for ProxyConnector {
                 guard,
                 where_to_look,
                 closed,
+                bind,
             } => {
-                let (proxy, timeout, guard, where_to_look, closed) = (
+                let (proxy, timeout, guard, where_to_look, closed, bind) = (
                     proxy.clone(),
                     *timeout,
                     *guard,
                     where_to_look.clone(),
                     closed.clone(),
+                    bind.clone(),
                 );
                 Box::pin(async move {
                     // As in the direct arm: refuse before any lookup or dial when the stack
@@ -373,7 +397,7 @@ impl tower_service::Service<Uri> for ProxyConnector {
                     if closed.is_set() {
                         return Err(closed.refuse());
                     }
-                    let stream = connect_tcp(&proxy, target, timeout).await?;
+                    let stream = connect_tcp_from(&proxy, target, timeout, bind.as_deref()).await?;
                     Ok(TokioIo::new(stream))
                 })
             }
@@ -401,6 +425,7 @@ async fn dial_direct(
     addrs: &[SocketAddr],
     budget: Duration,
     closed: &Closed,
+    bind: &Bind,
 ) -> Result<TokioIo<TcpStream>, BoxError> {
     let order = interleaved(addrs);
     if order.is_empty() {
@@ -408,7 +433,7 @@ async fn dial_direct(
     }
     // The whole dial shares the request's budget, so a slow first attempt does not stop the last
     // address from being tried; no attempt carries a timeout of its own.
-    match tokio::time::timeout(budget, staggered(order, closed)).await {
+    match tokio::time::timeout(budget, staggered(order, closed, bind)).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -459,8 +484,10 @@ fn interleaved(addrs: &[SocketAddr]) -> VecDeque<SocketAddr> {
 }
 
 /// Starts one attempt on `addr`: the flag is read, the connect recorded and the dial made in the
-/// same step, so nothing can slip a replaced stack's dial between them (N1).
-fn dial_one(addr: SocketAddr, closed: Closed) -> Dial {
+/// same step, so nothing can slip a replaced stack's dial between them (N1). The dial leaves from
+/// `bind`'s address of `addr`'s family, through [`fbt_net::tcp::connect`], which records the
+/// connect right before it is made (and records nothing for a family it refuses).
+fn dial_one(addr: SocketAddr, closed: Closed, bind: Bind) -> Dial {
     Box::pin(async move {
         // (tests) A dial a test holds open, *before* the flag is read so that a test's ordering
         // matches the production one: nothing stands between the check and the dial.
@@ -471,21 +498,21 @@ fn dial_one(addr: SocketAddr, closed: Closed) -> Dial {
         if closed.is_set() {
             return Err(closed.refuse());
         }
-        // audit: recorded here, in the same step as the dial, so a direct dial by name or by
-        // literal is visible to the outbound audit (a lookup records the name alone, and this
-        // connector dials the answers itself).
-        audit::record(audit::Outbound::TcpConnect(addr));
         // (tests) An attempt a test holds open *inside* the connect: it already passed its
-        // closed check and recorded its connect, so a test can replace the stack while the
-        // dial is in flight and see what the rest of the staggered attempts do (N1). The
-        // release fails the attempt, as a blackholed route would end it.
+        // closed check and its connect is recorded as the helper would, so a test can replace
+        // the stack while the dial is in flight and see what the rest of the staggered attempts
+        // do (N1). The release fails the attempt, as a blackholed route would end it.
         #[cfg(test)]
         if let Some(gate) = take_hang_gate(addr) {
+            audit::record(audit::Outbound::TcpConnect(addr));
             gate.park().await;
             return Err(io::Error::other("hung connect released").into());
         }
-        // audit: recorded above, same step as the dial (N1); the test hook between them compiles out
-        TcpStream::connect(addr).await.map_err(Into::into)
+        // The dial and its record, in the same step (N1): by name or by literal, successful or
+        // not, every direct dial is visible to the outbound audit.
+        fbt_net::tcp::connect(addr, bind.as_deref())
+            .await
+            .map_err(Into::into)
     })
 }
 
@@ -496,6 +523,7 @@ fn dial_one(addr: SocketAddr, closed: Closed) -> Dial {
 async fn staggered(
     mut pending: VecDeque<SocketAddr>,
     closed: &Closed,
+    bind: &Bind,
 ) -> Result<TokioIo<TcpStream>, BoxError> {
     let mut in_flight: Vec<Dial> = Vec::new();
     let mut last: Option<BoxError> = None;
@@ -517,7 +545,7 @@ async fn staggered(
                     break;
                 }
                 if let Some(addr) = pending.pop_front() {
-                    in_flight.push(dial_one(addr, closed.clone()));
+                    in_flight.push(dial_one(addr, closed.clone(), bind.clone()));
                     next = Some(tokio::time::Instant::now() + STAGGER);
                 }
             }

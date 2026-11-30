@@ -206,6 +206,9 @@ impl NetStack {
         let applied = net.effective();
         let mut effective = settings.clone();
         effective.set_network(applied.clone());
+        // The tracker client's HTTP(S) connections, web seeds included, and
+        // its own UDP sockets leave from the bind addresses too.
+        effective.tracker.bind = applied.bind.clone();
         // Any proxy that does not relay UDP turns UDP off entirely: no socket
         // is bound (so no DHT, no uTP, no UDP trackers, and nothing sends
         // from the host's own address), by the 3.3 ruling. A direct session
@@ -216,7 +219,7 @@ impl NetStack {
         let local_addrs: Vec<SocketAddr> = endpoints.iter().map(|e| e.addr).collect();
         let relayed = relay.is_some();
         let udp: Vec<SharedUdpSocket> = match relay {
-            Some(assoc) => vec![bind_relay(&local_addrs, assoc)?],
+            Some(assoc) => vec![bind_relay(&local_addrs, applied.bind.as_deref(), assoc)?],
             None if bind_udp => {
                 let mut udp: Vec<SharedUdpSocket> =
                     endpoints.iter().filter_map(|e| e.udp.clone()).collect();
@@ -436,20 +439,32 @@ impl NetStack {
 }
 
 /// A UDP socket on a free port of `local_addrs`' first IP of the relay's
-/// family (IPv4 in practice), else the unspecified address.
+/// family (IPv4 in practice), else the unspecified address. With `bind` set
+/// ([`Settings::bind`]) the socket is on `bind`'s address of the relay's
+/// family instead, and without one the build fails rather than send from
+/// any other address.
 fn bind_relay(
     local_addrs: &[SocketAddr],
+    bind: Option<&[std::net::IpAddr]>,
     assoc: Socks5Udp,
 ) -> Result<SharedUdpSocket, SessionError> {
     let v4 = assoc.relay().is_ipv4();
-    let ip = local_addrs.iter().find(|a| a.is_ipv4() == v4).map_or(
-        if v4 {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-        } else {
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        },
-        SocketAddr::ip,
-    );
+    let ip = match bind {
+        Some(bind) => *bind.iter().find(|ip| ip.is_ipv4() == v4).ok_or_else(|| {
+            SessionError::Proxy(fbt_net::proxy::ProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no bind address of the SOCKS5 relay's family",
+            )))
+        })?,
+        None => local_addrs.iter().find(|a| a.is_ipv4() == v4).map_or(
+            if v4 {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            },
+            SocketAddr::ip,
+        ),
+    };
     SharedUdpSocket::bind_relayed(SocketAddr::new(ip, 0), assoc)
         .map_err(|e| SessionError::Proxy(fbt_net::proxy::ProxyError::Io(e)))
 }
