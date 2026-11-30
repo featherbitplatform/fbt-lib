@@ -300,6 +300,9 @@ impl Actor {
         let num_pieces = ctx.have.len();
         let tx = spawn_outgoing(addr, ctx, self.mse_provide(&addr), transport, utp);
         let mut peer = Peer::new(addr, tx, self.generation, num_pieces, transport, source);
+        // Stacks start at generation 1: `on_disconnected` reads a uTP
+        // peer's generation to tell a replaced stack's connection.
+        debug_assert_ne!(net_generation, 0, "a dial stamped with no stack");
         peer.net_generation = net_generation;
         peer.outgoing = true;
         peer.connecting = true;
@@ -564,6 +567,9 @@ impl Actor {
             transport,
             PeerSource::Incoming,
         );
+        // Stacks start at generation 1: `on_disconnected` reads a uTP
+        // peer's generation to tell a replaced stack's connection.
+        debug_assert_ne!(generation, 0, "a connection stamped with no stack");
         peer.net_generation = generation;
         peer.have_sent = Some(have);
         self.peers.insert(key, peer);
@@ -986,6 +992,12 @@ impl Actor {
         // went away, usually before `on_network_changed` reached it, and the
         // actor reports an I/O error. It is reported as the change, like the
         // connections the change closes itself.
+        // Every uTP peer is stamped where it is created (`spawn_dial`, the
+        // accept path), with a stack generation, which starts at 1.
+        debug_assert!(
+            p.transport != Transport::Utp || p.net_generation != 0 || cfg!(test),
+            "a uTP peer with no network generation"
+        );
         let replaced = p.transport == Transport::Utp
             && p.net_generation < self.shared.net().generation
             && reason != DisconnectReason::Shutdown;

@@ -1,7 +1,7 @@
 //! The session: torrent registry, peer listener, events and limits.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -23,9 +23,7 @@ use crate::disk::DiskPool;
 use crate::error::SessionError;
 use crate::event::{Event, EventMask, EventStream, ExternalIpSource, ProxyState};
 use crate::listener::ListenerState;
-use crate::net::{
-    Endpoint, ExternalIp, ListenError, bind_all_strict, held_by, spawn_lsd_task, spawn_nat_task,
-};
+use crate::net::{ExternalIp, ListenError, Prebound, prebind, spawn_lsd_task, spawn_nat_task};
 use crate::netstack::NetStack;
 use crate::proxy_health::{ProxyHealth, build_failed_state, classify, spawn as spawn_proxy_health};
 use crate::queue::{QueueEntry, QueueSettings, is_slow, plan, running_since};
@@ -941,34 +939,32 @@ impl SessionInner {
         } else {
             old.local_addrs.clone()
         };
-        // 0. A change of the listen addresses binds them first, strictly,
-        // while the old stack still runs: one address that cannot be bound
-        // in full fails the change right here, with nothing touched (the
-        // same sockets, the same stored settings, the same proxy health, no
-        // peer closed). An address the running stack holds (an explicit
-        // port kept from the old list) cannot be bound beside it: it is
-        // bound after the old stack is shut down, as every rebuild does.
-        // The pre-bound endpoints are locals: every return below drops
-        // them, so no port stays taken by a change that did not apply.
-        let bound: Vec<Option<Endpoint>> = if listen_changed {
+        // 0. A change of the listen addresses binds them first, while the
+        // old stack still runs: one address that cannot be bound in full
+        // fails the change right here, with nothing touched (the same
+        // sockets, the same stored settings, the same proxy health, no peer
+        // closed). Two exceptions. An address whose IP already failed on the
+        // running stack (in its listen errors: an interface or family this
+        // host does not have, as `[::]` without IPv6 in the default list)
+        // is bound tolerantly, as at the start, so such a host can still
+        // move its port; only if nothing binds at all is the change refused.
+        // And an address the running stack holds (an explicit port kept
+        // from the old list) cannot be bound beside it: it is bound after
+        // the old stack is shut down, as every rebuild does. The pre-bound
+        // endpoints are locals: every return below drops them, so no port
+        // stays taken by a change that did not apply.
+        let bound: Vec<Prebound> = if listen_changed {
             let applied = net.effective();
             let bind_udp = relay.is_none() && applied.proxy.kind == ProxyKind::None;
-            let fresh: Vec<SocketAddr> = addrs
-                .iter()
-                .copied()
-                .filter(|a| !held_by(&old.local_addrs, *a))
-                .collect();
-            let mut fresh_bound = bind_all_strict(&probe, &applied, &fresh, bind_udp)?.into_iter();
-            addrs
-                .iter()
-                .map(|a| {
-                    if held_by(&old.local_addrs, *a) {
-                        None
-                    } else {
-                        fresh_bound.next()
-                    }
-                })
-                .collect()
+            let degraded: Vec<IpAddr> = old.listen_errors.iter().map(|e| e.addr.ip()).collect();
+            prebind(
+                &probe,
+                &applied,
+                &addrs,
+                &old.local_addrs,
+                &degraded,
+                bind_udp,
+            )?
         } else {
             Vec::new()
         };
@@ -1238,9 +1234,20 @@ impl Session {
     /// port; a port of 0 picks a free one, as at the start). If any of them
     /// cannot be bound the change fails with [`SessionError::Bind`] and the
     /// session keeps running as it was: the same sockets, the same stored
-    /// settings, the same proxy state, no peer closed. An address the
-    /// running session already listens on is bound once the old sockets are
-    /// closed, as an unchanged one is. On success the old sockets close,
+    /// settings, the same proxy state, no peer closed. Two exceptions. An
+    /// address whose IP already failed on the running session (one of
+    /// [`listen_errors`](Self::listen_errors): an interface or address
+    /// family the host does not have, such as `[::]` on a host without
+    /// IPv6) is bound as at the start: a failure is reported in
+    /// `listen_errors` again and does not fail the change, unless no
+    /// address binds at all (then the change fails with
+    /// [`SessionError::Bind`] and nothing changes). And an address kept
+    /// from the old list with an explicit port, or overlapping one the
+    /// running session listens on (a wildcard and a specific address on the
+    /// same port), can only be bound once the old sockets are closed, as an
+    /// unchanged one is: a failure there is reported in `listen_errors`, and
+    /// if nothing binds at all the change takes the closed-stack path
+    /// described below. On success the old sockets close,
     /// [`local_addrs`](Self::local_addrs) returns the new bound addresses,
     /// the UPnP and NAT-PMP mappings move to the new port (the old ones are
     /// removed), and every torrent announces the new port to its trackers
@@ -1256,6 +1263,12 @@ impl Session {
     /// down or will not relay UDP does not fail the change; the new state is
     /// reported through [`proxy_state`](Self::proxy_state) and, when it
     /// differs, [`Event::ProxyStateChanged`].
+    ///
+    /// `net` replaces the whole value, listen addresses included: start
+    /// from [`network_settings`](Self::network_settings) and change what you
+    /// need. [`NetworkSettings::default`] (or a value deserialised from a
+    /// payload without `listen_addrs`) carries the default listen
+    /// addresses, so passing it moves the listeners there.
     ///
     /// Fails with [`SessionError::InvalidSettings`] (the proxy's own
     /// [`validate`](fbt_net::proxy::ProxyConfig::validate), an empty or

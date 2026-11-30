@@ -907,6 +907,13 @@ impl Default for Settings {
 /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged).
 /// [`Settings::network`] and [`Settings::set_network`] convert to and from
 /// the flat [`Settings`] fields.
+///
+/// A value is applied whole. Since `listen_addrs` is part of it,
+/// [`Default`] (and a serialised value without `listen_addrs`, which
+/// deserialises to the default addresses) moves the listeners to
+/// [`Settings::default`]'s addresses: build a change from
+/// [`Session::network_settings`](crate::Session::network_settings) and
+/// change what you need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
@@ -937,7 +944,8 @@ pub struct NetworkSettings {
     /// has the ports bound). A new list is bound in full before the change
     /// applies, or the change fails with
     /// [`SessionError::Bind`](crate::SessionError::Bind) and nothing
-    /// changes; see
+    /// changes, except for addresses already failing and addresses the
+    /// running session holds; see
     /// [`Session::set_network_settings`](crate::Session::set_network_settings).
     pub listen_addrs: Vec<SocketAddr>,
 }

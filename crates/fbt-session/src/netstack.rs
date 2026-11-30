@@ -42,7 +42,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::SessionError;
 use crate::net::{
-    Endpoint, ListenError, LsdHub, bind_all, fallback_udp, start_dht, start_port_mapping, utp_for,
+    ListenError, LsdHub, Prebound, bind_all, fallback_udp, start_dht, start_port_mapping, utp_for,
     utp_sockets,
 };
 use crate::settings::{NetworkSettings, Settings};
@@ -183,17 +183,17 @@ impl NetStack {
         .await
     }
 
-    /// [`build`](Self::build) with some of `addrs` already bound: `bound[i]`,
-    /// when `Some`, is the endpoint of `addrs[i]`, which a change of the
-    /// listen addresses bound before the previous stack was shut down (see
-    /// [`bind_all`]). The others are bound here, as `build` binds
-    /// them. Every endpoint of `bound` is dropped (its sockets closed) when
-    /// the build fails.
+    /// [`build`](Self::build) with some of `addrs` handled already:
+    /// `bound[i]` is what [`prebind`](crate::net::prebind) did with
+    /// `addrs[i]` before the previous stack was shut down (see
+    /// [`bind_all`]); the others are bound here, as `build` binds them.
+    /// Every endpoint of `bound` is dropped (its sockets closed) when the
+    /// build fails.
     pub(crate) async fn build_with(
         settings: &Settings,
         net: &NetworkSettings,
         addrs: &[SocketAddr],
-        bound: Vec<Option<Endpoint>>,
+        bound: Vec<Prebound>,
         dht_state: Option<Vec<u8>>,
         generation: u64,
         relay: Option<Socks5Udp>,

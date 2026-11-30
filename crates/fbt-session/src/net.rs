@@ -69,10 +69,11 @@ pub(crate) struct Endpoint {
 /// Binds every address of `addrs`, in order: [`Settings::listen_addrs`] at
 /// the session's start, the addresses the previous stack had bound on a
 /// runtime change that keeps them (so the listen ports stay), or the new
-/// [`NetworkSettings::listen_addrs`] of a change of them. `bound[i]`, when
-/// `Some`, is the endpoint of `addrs[i]` already bound (by
-/// [`bind_all_strict`], before the previous stack was shut down) and is kept
-/// as it is; a missing entry counts as `None`. An address whose TCP bind
+/// [`NetworkSettings::listen_addrs`] of a change of them. `bound[i]` is what
+/// [`prebind`] did with `addrs[i]` before the previous stack was shut down:
+/// an endpoint it bound is kept as it is, a failure it tolerated is
+/// reported as it is (the address is not tried again), and
+/// [`Prebound::Later`] (as a missing entry) is bound here. An address whose TCP bind
 /// fails is skipped; one whose UDP bind fails keeps TCP only. Both are
 /// reported as [`ListenError`]s. Without `udp` (a SOCKS5 relay carries all
 /// UDP) only TCP is bound. The endpoints come back in `addrs` order. Fails
@@ -81,7 +82,7 @@ pub(crate) fn bind_all(
     settings: &Settings,
     net: &NetworkSettings,
     addrs: &[SocketAddr],
-    bound: Vec<Option<Endpoint>>,
+    bound: Vec<Prebound>,
     udp: bool,
 ) -> Result<(Vec<Endpoint>, Vec<ListenError>), SessionError> {
     let mut endpoints = Vec::new();
@@ -89,9 +90,18 @@ pub(crate) fn bind_all(
     let mut first: Option<io::Error> = None;
     let mut bound = bound.into_iter();
     for &addr in addrs {
-        if let Some(ep) = bound.next().flatten() {
-            endpoints.push(ep);
-            continue;
+        match bound.next() {
+            Some(Prebound::Bound(ep, err)) => {
+                errors.extend(err);
+                endpoints.push(ep);
+                continue;
+            }
+            Some(Prebound::Failed(err)) => {
+                first.get_or_insert_with(|| io::Error::other(err.message.clone()));
+                errors.push(err);
+                continue;
+            }
+            Some(Prebound::Later) | None => {}
         }
         match bind_listen(settings, net, addr, udp) {
             Ok((ep, udp_err)) => {
@@ -123,27 +133,87 @@ pub(crate) fn bind_all(
     Ok((endpoints, errors))
 }
 
-/// Binds every address of `addrs` in full, or nothing: the bind of a
-/// runtime change of the listen addresses, run before anything of the
-/// running stack is touched. Each address is bound as [`bind_all`] binds it
-/// (TCP, and UDP on the same port when `udp`), but the first address that
-/// cannot be bound in full, its TCP or (where UDP is wanted) its UDP side,
-/// fails the whole call with [`SessionError::Bind`] (the variant
-/// [`Session::new`](crate::Session::new) gives for a failed bind), naming the
-/// address and keeping the OS error's kind. The endpoints bound so far are
-/// dropped then, which closes their sockets. On success the endpoints come
-/// back in `addrs` order.
-pub(crate) fn bind_all_strict(
+/// What [`prebind`] did with one address of a runtime change of the listen
+/// addresses.
+#[derive(Debug)]
+pub(crate) enum Prebound {
+    /// Not bound yet: the running stack holds its port (see [`held_by`]), so
+    /// [`bind_all`] binds it once that stack is shut down.
+    Later,
+    /// Bound; with the error of its UDP side when only that failed (a
+    /// tolerated address).
+    Bound(Endpoint, Option<ListenError>),
+    /// Tolerated and not bound: reported in the new stack's
+    /// [`ListenError`]s, as at the start.
+    Failed(ListenError),
+}
+
+/// Binds the new addresses of a runtime change of the listen addresses,
+/// before anything of the running stack is touched, each as [`bind_all`]
+/// binds it (TCP, and UDP on the same port when `udp`). Returns one
+/// [`Prebound`] per address of `addrs`, in order:
+///
+/// - an address whose port the running stack holds (`held`, see
+///   [`held_by`]) is left for later;
+/// - an address whose IP failed on the running stack already (`degraded`,
+///   the IPs of its [`ListenError`]s: an address family or interface this
+///   host does not have, say `[::]` without IPv6) is bound tolerantly: a
+///   failure, of the whole address or of its UDP side, is recorded as it is
+///   at the start and does not fail the call;
+/// - every other address is bound strictly: the first one that cannot be
+///   bound in full, its TCP or (where UDP is wanted) its UDP side, fails the
+///   whole call with [`SessionError::Bind`] (the variant
+///   [`Session::new`](crate::Session::new) gives for a failed bind), naming
+///   the address and keeping the OS error's kind.
+///
+/// The call also fails with [`SessionError::Bind`] when nothing would be
+/// listening: no address bound and none left for later. On every failure
+/// the endpoints bound so far are dropped, which closes their sockets.
+pub(crate) fn prebind(
     settings: &Settings,
     net: &NetworkSettings,
     addrs: &[SocketAddr],
+    held: &[SocketAddr],
+    degraded: &[IpAddr],
     udp: bool,
-) -> Result<Vec<Endpoint>, SessionError> {
-    let mut endpoints = Vec::with_capacity(addrs.len());
+) -> Result<Vec<Prebound>, SessionError> {
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut first: Option<io::Error> = None;
     for &addr in addrs {
-        let failed = match bind_listen(settings, net, addr, udp) {
+        if held_by(held, addr) {
+            out.push(Prebound::Later);
+            continue;
+        }
+        let result = bind_listen(settings, net, addr, udp);
+        if degraded.contains(&addr.ip()) {
+            out.push(match result {
+                Ok((ep, udp_err)) => Prebound::Bound(
+                    ep,
+                    udp_err.map(|e| {
+                        warn!(%addr, error = %e, "cannot bind the UDP socket; TCP only on this address");
+                        ListenError {
+                            addr,
+                            udp_only: true,
+                            message: e.to_string(),
+                        }
+                    }),
+                ),
+                Err(e) => {
+                    warn!(%addr, error = %e, "cannot bind the listen address; skipping it");
+                    let err = ListenError {
+                        addr,
+                        udp_only: false,
+                        message: e.to_string(),
+                    };
+                    first.get_or_insert(e);
+                    Prebound::Failed(err)
+                }
+            });
+            continue;
+        }
+        let failed = match result {
             Ok((ep, None)) => {
-                endpoints.push(ep);
+                out.push(Prebound::Bound(ep, None));
                 continue;
             }
             // Dropping the TCP-only endpoint closes its listener.
@@ -155,7 +225,11 @@ pub(crate) fn bind_all_strict(
             format!("{addr}: {failed}"),
         )));
     }
-    Ok(endpoints)
+    if out.iter().all(|p| matches!(p, Prebound::Failed(_))) {
+        let e = first.unwrap_or_else(|| io::Error::other("no listen address"));
+        return Err(SessionError::Bind(e));
+    }
+    Ok(out)
 }
 
 /// Whether the running stack's bound addresses `held` hold the port that

@@ -89,15 +89,25 @@ async fn take_port() -> (SocketAddr, TcpListener, UdpSocket) {
 /// to `127.0.0.1:0` is a change of the configured value). The port is one
 /// the test took and let go of just before; should another program grab it
 /// in between, the session reports it and another port is tried.
-async fn session_on_own_port(mut st: Settings) -> Session {
+async fn session_on_own_port(st: Settings) -> Session {
+    session_on_own_port_and(st, &[]).await
+}
+
+/// [`session_on_own_port`] whose listen list goes on with `failing`,
+/// addresses that cannot bind on this host: they must all show up in
+/// `listen_errors`, and nothing else may.
+async fn session_on_own_port_and(mut st: Settings, failing: &[SocketAddr]) -> Session {
     for _ in 0..20 {
         let (addr, tcp, udp) = take_port().await;
         drop((tcp, udp));
-        st.listen_addrs = vec![addr];
+        st.listen_addrs = std::iter::once(addr)
+            .chain(failing.iter().copied())
+            .collect();
         let Ok(s) = Session::new(st.clone()).await else {
             continue;
         };
-        if s.listen_errors().is_empty() && s.local_addrs() == vec![addr] {
+        let errors: Vec<SocketAddr> = s.listen_errors().iter().map(|e| e.addr).collect();
+        if errors == failing && s.local_addrs() == vec![addr] {
             return s;
         }
         s.shutdown().await;
@@ -522,5 +532,92 @@ async fn a_failed_change_is_retried_on_the_listen_addrs_last_set() {
         "the retry did not bind the listen addresses last set"
     );
     assert_eq!(s.network_settings().listen_addrs, vec![addr]);
+    s.shutdown().await;
+}
+
+/// A loopback port whose UDP side the test holds while its TCP side is
+/// free (checked by binding and closing it, then handed over).
+async fn take_udp_only() -> (SocketAddr, UdpSocket) {
+    for _ in 0..50 {
+        let udp = UdpSocket::bind(loopback(0)).await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        if TcpListener::bind(addr).await.is_ok() {
+            return (addr, udp);
+        }
+    }
+    panic!("no loopback port with its TCP side free");
+}
+
+/// The UDP twin is part of "in full": a session that uses UDP refuses a
+/// port whose TCP side binds but whose UDP side another socket holds,
+/// rather than listening on TCP alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_port_whose_udp_side_is_in_use_is_refused() {
+    let s = session_on_own_port(settings()).await;
+    let before = s.network_settings();
+    let addrs = s.local_addrs();
+    let generation = s.net_generation();
+    let (held, _udp) = take_udp_only().await;
+
+    let err = s
+        .set_network_settings(with_listen(&s, vec![held]))
+        .await
+        .expect_err("a change to a port whose UDP side is in use succeeded");
+    assert!(matches!(err, SessionError::Bind(_)), "{err:?}");
+    assert_eq!(s.local_addrs(), addrs, "the sockets changed");
+    assert_eq!(s.network_settings(), before, "the settings changed");
+    assert_eq!(s.net_generation(), generation, "the stack was rebuilt");
+    assert!(s.listen_errors().is_empty(), "{:?}", s.listen_errors());
+    assert!(
+        TcpStream::connect(addrs[0]).await.is_ok(),
+        "the old address no longer accepts"
+    );
+    s.shutdown().await;
+}
+
+/// An address that cannot bind on this host: TEST-NET-1 (RFC 5737) is
+/// never assigned to an interface, so binding it fails with "address not
+/// available" on every platform (bind only: nothing is ever sent to it).
+fn unbindable(port: u16) -> SocketAddr {
+    SocketAddr::from(([192, 0, 2, 1], port))
+}
+
+/// An address that failed at the start (say `[::]` on a host without
+/// IPv6) does not pin the session to its port: an address whose IP is in
+/// `listen_errors` is bound as at the start, its failure reported again,
+/// while the healthy one moves. Only a list where nothing binds at all is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_failing_since_the_start_does_not_block_a_port_change() {
+    let s = session_on_own_port_and(settings(), &[unbindable(0)]).await;
+    let old = s.local_addr();
+    let before = s.network_settings();
+    let generation = s.net_generation();
+
+    // Nothing would bind: refused, nothing changed.
+    let err = s
+        .set_network_settings(with_listen(&s, vec![unbindable(7)]))
+        .await
+        .expect_err("a list where nothing binds was applied");
+    assert!(matches!(err, SessionError::Bind(_)), "{err:?}");
+    assert_eq!(s.local_addrs(), vec![old], "the sockets changed");
+    assert_eq!(s.network_settings(), before, "the settings changed");
+    assert_eq!(s.net_generation(), generation, "the stack was rebuilt");
+
+    // Both ports change: the healthy address moves, the failing one is
+    // reported again.
+    let asked = vec![loopback(0), unbindable(7)];
+    s.set_network_settings(with_listen(&s, asked.clone()))
+        .await
+        .expect("the failing address blocked the port change");
+    let now = s.local_addrs();
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert_eq!(now[0].ip(), old.ip());
+    assert_ne!(now[0], old, "the healthy address did not move");
+    let errors = s.listen_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].addr, unbindable(7));
+    assert!(!errors[0].udp_only, "{errors:?}");
+    assert_eq!(s.network_settings().listen_addrs, asked);
     s.shutdown().await;
 }
