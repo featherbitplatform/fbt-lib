@@ -452,10 +452,12 @@ impl TorrentHandle {
         self.call(|tx| Cmd::SetPriorities(p, tx)).await?
     }
 
-    /// Downloads one file's pieces in order, lowest index first, ahead of
-    /// other pieces of the same priority (`on`), or rarest first again (`!on`).
-    /// Other files are not affected. Not saved in the resume data: it lasts
-    /// until it is turned off or the torrent is removed or the session restarts.
+    /// Downloads one file's pieces in order: the file's pieces are picked
+    /// and requested in order, lowest index first, ahead of other pieces of
+    /// the same priority (`on`), or rarest first again (`!on`). The order
+    /// they complete in is not guaranteed. Other files are not affected.
+    /// Not saved in the resume data: it lasts until it is turned off or the
+    /// torrent is removed or the session restarts.
     ///
     /// Fails with [`SessionError::NoMetadata`] for a magnet whose metadata has
     /// not arrived, and [`SessionError::InvalidFileIndex`] for a file past the end.
