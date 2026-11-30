@@ -190,6 +190,9 @@ impl Actor {
         let meta = Arc::clone(&l.meta);
         let wanted = Arc::clone(&l.wanted);
         let allocation = self.allocation;
+        // Allocation happens only on the first check job of this session.
+        let first_check = !self.allocation_done;
+        self.allocation_done = true;
         let layout = l.layout;
         let done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -211,8 +214,9 @@ impl Actor {
             // A `Full` torrent reserves every wanted file before any piece
             // is read: a full disk fails here with the OS message, as a
             // failed write does.
-            if allocation == AllocationMode::Full
-                && let Err(e) = wanted.allocate(&*storage)
+            if first_check
+                && allocation == AllocationMode::Full
+                && let Err(e) = wanted.allocate(&*storage, &cancel)
             {
                 return Job::Checked {
                     generation,

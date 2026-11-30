@@ -73,6 +73,10 @@ pub enum AllocationMode {
     /// fails here with the OS message rather than mid-download. Skipped
     /// files are not allocated, and a file that becomes wanted later is
     /// not allocated (only the files wanted when the torrent is added).
+    ///
+    /// A filesystem without `fallocate` support (some network and FUSE
+    /// mounts) puts the torrent in its error state on Linux and Android.
+    /// A cancelled first check gives up the fill instead of erroring.
     Full,
 }
 
@@ -156,7 +160,10 @@ pub struct DiskSettings {
     /// How a torrent's files are given their length on disk when the
     /// torrent is added (see [`AllocationMode`]).
     pub allocation: AllocationMode,
-    /// Check the data of a torrent before it becomes a seed.
+    /// Check the data of a torrent before it becomes a seed: a torrent
+    /// paused at the last flush finishes without the check, and a storage
+    /// that keeps returning bad data makes the torrent download and check
+    /// again without end.
     pub recheck_on_completion: bool,
 }
 
@@ -555,7 +562,10 @@ pub struct Settings {
     /// pieces that fail are downloaded again and the torrent finishes after
     /// the check passes, `Event::TorrentFinished` still firing exactly once.
     /// The check closes the torrent's peers, as a recheck does. A torrent
-    /// added already complete is not rechecked. Changed at runtime with
+    /// added already complete is not rechecked. A torrent that is paused
+    /// when its last piece is flushed finishes without the check. A
+    /// storage that keeps returning bad data makes the torrent download
+    /// and check again without end. Changed at runtime with
     /// [`Session::set_disk_settings`](crate::Session::set_disk_settings).
     pub recheck_on_completion: bool,
     /// How long a verified piece may stay unwritten (30 s). Non-zero.

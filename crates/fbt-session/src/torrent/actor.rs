@@ -194,11 +194,16 @@ impl WantedFiles {
 
     /// Gives every wanted file its full length on disk. Blocking: disk
     /// threads only. Called right after [`apply`](Self::apply), so the
-    /// storage knows which files are skipped.
-    pub(super) fn allocate(&self, storage: &dyn Storage) -> io::Result<()> {
+    /// storage knows which files are skipped. `cancel` is the check's
+    /// cancel flag: the storage gives up at it.
+    pub(super) fn allocate(
+        &self,
+        storage: &dyn Storage,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()> {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        storage.allocate(&flags)
+        storage.allocate(&flags, cancel)
     }
 }
 
@@ -411,6 +416,9 @@ pub(crate) struct Actor {
     pub(super) completion_checked: bool,
     /// The file allocation mode this torrent was added with.
     pub(super) allocation: AllocationMode,
+    /// Whether the first check job of this session already allocated:
+    /// allocation happens only on the first check.
+    pub(super) allocation_done: bool,
     /// The first write error since the last `stop` began: `stop` reports
     /// it, since its data was lost.
     pub(super) write_error: Option<io::Error>,
@@ -548,6 +556,7 @@ impl Actor {
             storage,
             magnet,
             allocation,
+            allocation_done: false,
             metainfo_cell,
             metadata_check: false,
             check_seq: 0,

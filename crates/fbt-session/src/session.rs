@@ -1618,6 +1618,10 @@ impl Session {
     /// completion flush lands. Setting the value already in effect does
     /// nothing: no command, no flush. Fails with
     /// [`SessionError::Shutdown`] once the session is shutting down.
+    ///
+    /// This waits for each torrent's acknowledgement: a torrent in the
+    /// middle of a storage move defers the command, and answers when the
+    /// move ends (no timeout).
     pub async fn set_disk_settings(&self, d: DiskSettings) -> Result<(), SessionError> {
         let _guard = self.inner.change.lock().await;
         let shared = &self.inner.shared;

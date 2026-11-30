@@ -99,7 +99,7 @@ impl Storage for FailingAllocStorage {
     fn delete_files(&self) -> io::Result<()> {
         self.inner.delete_files()
     }
-    fn allocate(&self, wanted: &[bool]) -> io::Result<()> {
+    fn allocate(&self, wanted: &[bool], _cancel: &std::sync::atomic::AtomicBool) -> io::Result<()> {
         let _ = wanted;
         if self.fail.load(Ordering::SeqCst) {
             return Err(io::Error::other("disk full"));
