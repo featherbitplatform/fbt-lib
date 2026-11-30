@@ -1386,6 +1386,8 @@ pub(super) mod tests {
                 Transport::Utp,
                 crate::event::PeerSource::Tracker,
             );
+            // Dialled on the stack installed now, as `spawn_dial` stamps it.
+            p.net_generation = a.shared.net().generation;
             p.outgoing = true;
             p.holepunch = true;
             a.peers.insert(key, p);
@@ -1479,6 +1481,7 @@ pub(super) mod tests {
             Transport::Utp,
             crate::event::PeerSource::Tracker,
         );
+        p.net_generation = a.shared.net().generation;
         p.connected = true;
         p.reported = Some(c);
         a.peers.insert(live, p);
@@ -1492,6 +1495,7 @@ pub(super) mod tests {
             Transport::Utp,
             crate::event::PeerSource::Tracker,
         );
+        p.net_generation = a.shared.net().generation;
         p.outgoing = true;
         p.holepunch = true;
         a.peers.insert(attempt, p);
@@ -1513,6 +1517,7 @@ pub(super) mod tests {
             Transport::Utp,
             crate::event::PeerSource::Tracker,
         );
+        p.net_generation = a.shared.net().generation;
         p.outgoing = true;
         a.peers.insert(lone, p);
         a.on_peer_event(gone(lone, timeout.clone(), Some(Transport::Utp)));
