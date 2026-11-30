@@ -13,8 +13,8 @@ use std::time::Duration;
 use fbt_metainfo::Metainfo;
 use fbt_session::storage::{MemStorage, Storage};
 use fbt_session::{
-    AddTorrent, AllocationMode, DiskSettings, Event, EventMask, EventStream, Session, Settings,
-    TorrentHandle, TorrentState,
+    AddTorrent, AllocationMode, DiskSettings, Event, EventMask, EventStream, Priority, Session,
+    Settings, TorrentHandle, TorrentState,
 };
 use support::*;
 
@@ -310,6 +310,18 @@ async fn allocation_applies_to_torrents_added_after_the_change() {
         .set_disk_settings(DiskSettings::new(64 * MIB, AllocationMode::Full, false))
         .await
         .unwrap();
+    // A is rechecked with the new mode in effect: its check job runs
+    // after the switch, so the assertion below can fail on a check job
+    // that reads the mode from the session instead of the add time.
+    h_a.force_recheck().await.unwrap();
+    assert!(
+        wait_state(&h_a, |s| *s == TorrentState::Downloading, T).await,
+        "never Downloading after the recheck"
+    );
+    assert!(
+        !dir_a.path().join("torrent/a").exists(),
+        "a Sparse torrent rechecked after the change keeps its mode"
+    );
     let (m_b, _pb) = make_torrent(&[("a", size as usize)], piece_len as u32);
     let dir_b = tempfile::tempdir().unwrap();
     let h_b = session
@@ -351,6 +363,56 @@ async fn allocation_applies_to_torrents_added_after_the_change() {
     assert!(!dir_a.path().join("torrent/a").exists());
     let meta = std::fs::metadata(dir_b.path().join("torrent/a")).expect("the file exists");
     assert!(meta.blocks() * 512 >= size);
+    session.shutdown().await;
+}
+
+/// Allocation happens only on the first check: a file skipped at add and
+/// made wanted later is not allocated by a later check.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allocation_happens_only_on_the_first_check() {
+    use std::os::unix::fs::MetadataExt;
+
+    let piece_len = 16_384usize;
+    let size = 4 * MIB;
+    let (m, _payload) = make_torrent(
+        &[("a", size as usize), ("b", size as usize)],
+        piece_len as u32,
+    );
+    let mut s = test_settings();
+    s.allocation = AllocationMode::Full;
+    let session = Session::new(s).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = AddTorrent::new(m, dir.path().to_path_buf());
+    p.file_priorities = vec![Priority::Normal, Priority::Skip];
+    let h = session.add_torrent(p).await.unwrap();
+    assert!(
+        wait_state(&h, |s| *s == TorrentState::Downloading, T).await,
+        "never Downloading"
+    );
+    let file_a = dir.path().join("torrent/a");
+    let file_b = dir.path().join("torrent/b");
+    let meta = std::fs::metadata(&file_a).unwrap();
+    assert_eq!(meta.len(), size, "the wanted file is allocated at add");
+    assert!(
+        meta.blocks() * 512 >= size,
+        "the wanted file is allocated at add: blocks {}",
+        meta.blocks()
+    );
+    assert!(!file_b.exists(), "the skipped file is not allocated at add");
+
+    h.set_file_priorities(vec![Priority::Normal, Priority::Normal])
+        .await
+        .unwrap();
+    h.force_recheck().await.unwrap();
+    assert!(
+        wait_state(&h, |s| *s == TorrentState::Downloading, T).await,
+        "never Downloading after the recheck"
+    );
+    assert!(
+        !file_b.exists(),
+        "a file made wanted later is not allocated by the recheck"
+    );
     session.shutdown().await;
 }
 
@@ -417,6 +479,20 @@ async fn recheck_on_completion_checks_before_finishing() {
             break;
         }
     }
+    // Keep collecting for half a second: a second TorrentFinished (or any
+    // late event) would still be counted here.
+    let window_end = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let remaining = window_end.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, ev.recv()).await {
+            Ok(Some(ev)) => events.push(ev),
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
 
     let last_piece = events
         .iter()
@@ -446,24 +522,11 @@ async fn recheck_on_completion_checks_before_finishing() {
         )
     });
     assert!(seeding.is_some(), "Seeding after CheckingFiles: {events:?}");
-    assert!(
-        matches!(events.last(), Some(Event::TorrentFinished { .. })),
-        "TorrentFinished is last: {events:?}"
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| matches!(e, Event::TorrentFinished { .. }))
-            .count(),
-        1,
-        "TorrentFinished exactly once: {events:?}"
-    );
-
-    // No second TorrentFinished within half a second.
-    let late = tokio::time::timeout(Duration::from_millis(500), ev.recv()).await;
-    if let Ok(Some(Event::TorrentFinished { .. })) = late {
-        panic!("a second TorrentFinished arrived");
-    }
+    let finished = events
+        .iter()
+        .filter(|e| matches!(e, Event::TorrentFinished { .. }))
+        .count();
+    assert_eq!(finished, 1, "TorrentFinished exactly once: {events:?}");
 
     l.shutdown().await;
     seed.0.shutdown().await;
@@ -495,23 +558,42 @@ async fn recheck_that_finds_a_bad_piece_downloads_it_again() {
     storage.arm();
     lh.add_peer(seed.0.local_addr()).await.unwrap();
 
-    let mut piece_events = 0;
+    let mut events = Vec::new();
     loop {
         let ev = tokio::time::timeout(T, ev.recv())
             .await
             .expect("timed out waiting for events")
             .expect("the event stream ended");
-        if let Event::PieceFinished { .. } = ev {
-            piece_events += 1;
-        }
-        if matches!(ev, Event::TorrentFinished { .. }) {
+        let is_finished = matches!(ev, Event::TorrentFinished { .. });
+        events.push(ev);
+        if is_finished {
             break;
         }
     }
+    let piece_events = events
+        .iter()
+        .filter(|e| matches!(e, Event::PieceFinished { .. }))
+        .count();
     assert_eq!(
         piece_events,
         pieces + 1,
         "the bad piece is downloaded again: {piece_events} PieceFinished events"
+    );
+    let checking = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::StateChanged {
+                    state: TorrentState::CheckingFiles { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        checking, 2,
+        "the second completion is checked again: {events:?}"
     );
 
     l.shutdown().await;
