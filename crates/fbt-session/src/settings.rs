@@ -54,6 +54,66 @@ pub enum EncryptionPolicy {
     Disabled,
 }
 
+/// The connection limits, the encryption policy and the PEX switch of a
+/// session: [`Settings::max_peers_global`],
+/// [`Settings::max_peers_per_torrent`], [`Settings::encryption`] and
+/// [`Settings::pex_enabled`], changed at runtime with
+/// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
+///
+/// A session built with [`Settings::connection`] runs with these values; a
+/// later change replaces them on the running session. The two limits are
+/// refused when zero, the same as the rest of [`Settings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct ConnectionSettings {
+    /// Connected peers across all torrents.
+    pub max_peers_global: usize,
+    /// Connected peers per torrent.
+    pub max_peers_per_torrent: usize,
+    /// MSE/PE policy for outgoing and incoming connections.
+    pub encryption: EncryptionPolicy,
+    /// Exchange peers with connected peers (BEP 11 `ut_pex`). Private
+    /// torrents never do, whatever this says.
+    pub pex_enabled: bool,
+}
+
+impl ConnectionSettings {
+    /// A pair of limits, an encryption policy and a PEX switch.
+    pub fn new(
+        max_peers_global: usize,
+        max_peers_per_torrent: usize,
+        encryption: EncryptionPolicy,
+        pex_enabled: bool,
+    ) -> Self {
+        ConnectionSettings {
+            max_peers_global,
+            max_peers_per_torrent,
+            encryption,
+            pex_enabled,
+        }
+    }
+
+    /// Checks the limits are not zero; the error names the field.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.max_peers_global == 0 {
+            return Err("max_peers_global must be greater than zero".to_owned());
+        }
+        if self.max_peers_per_torrent == 0 {
+            return Err("max_peers_per_torrent must be greater than zero".to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl Default for ConnectionSettings {
+    /// The values [`Settings::default`] has for the four fields.
+    fn default() -> Self {
+        Settings::default().connection()
+    }
+}
+
 /// The seeding limits of a session: the share ratio and the total seeding
 /// time an auto-managed seed is allowed ([`Settings::seed_ratio_limit`],
 /// [`Settings::seed_time_limit`], changed at runtime with
@@ -119,9 +179,11 @@ pub struct Settings {
     /// that cannot be bound is skipped and reported by
     /// [`Session::listen_errors`](crate::Session::listen_errors).
     pub listen_addrs: Vec<SocketAddr>,
-    /// Connected peers per torrent.
+    /// Connected peers per torrent. Changed at runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub max_peers_per_torrent: usize,
-    /// Connected peers across all torrents.
+    /// Connected peers across all torrents. Changed at runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub max_peers_global: usize,
     /// Connections a torrent accepts from one IP address (non-zero; an
     /// IPv4-mapped address counts as its IPv4 address). Further ones are
@@ -193,7 +255,9 @@ pub struct Settings {
     pub connect_timeout: Duration,
     /// Time allowed for the handshake exchange, the MSE handshake included.
     pub handshake_timeout: Duration,
-    /// MSE/PE policy for outgoing and incoming connections.
+    /// MSE/PE policy for outgoing and incoming connections. Changed at
+    /// runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub encryption: EncryptionPolicy,
     /// A peer that sends nothing for this long is disconnected (non-zero).
     pub peer_idle_timeout: Duration,
@@ -278,7 +342,8 @@ pub struct Settings {
     #[doc(hidden)]
     pub dht_query_rate_per_ip: u32,
     /// Exchange peers with connected peers (BEP 11 `ut_pex`). Private
-    /// torrents never do, whatever this says.
+    /// torrents never do, whatever this says. Changed at runtime with
+    /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
     pub pex_enabled: bool,
     /// Time between PEX messages to one peer (non-zero); a peer's own
     /// messages are accepted at most once per three quarters of it.
@@ -624,6 +689,7 @@ impl Settings {
             ));
         }
         self.seed_limits().validate()?;
+        self.connection().validate()?;
         self.queue.validate()?;
         self.proxy.validate().map_err(|e| format!("proxy: {e}"))?;
         self.read_ahead.validate()
@@ -641,6 +707,33 @@ impl Settings {
     pub fn set_seed_limits(&mut self, limits: SeedLimits) {
         self.seed_ratio_limit = limits.ratio;
         self.seed_time_limit = limits.time;
+    }
+
+    /// The connection limits, the encryption policy and the PEX switch as a
+    /// [`ConnectionSettings`]:
+    /// [`max_peers_global`](Self::max_peers_global),
+    /// [`max_peers_per_torrent`](Self::max_peers_per_torrent),
+    /// [`encryption`](Self::encryption) and
+    /// [`pex_enabled`](Self::pex_enabled). The inverse of
+    /// [`set_connection`](Self::set_connection); what
+    /// [`Session::connection_settings`](crate::Session::connection_settings)
+    /// reports.
+    pub fn connection(&self) -> ConnectionSettings {
+        ConnectionSettings::new(
+            self.max_peers_global,
+            self.max_peers_per_torrent,
+            self.encryption,
+            self.pex_enabled,
+        )
+    }
+
+    /// Assigns the fields [`connection`](Self::connection) reads; everything
+    /// else is left as it is.
+    pub fn set_connection(&mut self, c: ConnectionSettings) {
+        self.max_peers_global = c.max_peers_global;
+        self.max_peers_per_torrent = c.max_peers_per_torrent;
+        self.encryption = c.encryption;
+        self.pex_enabled = c.pex_enabled;
     }
 
     /// The runtime network settings this session starts with: the proxy and

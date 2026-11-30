@@ -141,7 +141,7 @@ impl Actor {
     /// PEX runs: enabled in the settings and the torrent not (known to be)
     /// private.
     pub(super) fn pex_active(&self) -> bool {
-        self.shared.settings.pex_enabled && !self.is_private()
+        self.shared.connection_settings().pex_enabled && !self.is_private()
     }
 
     /// The receive gap: three quarters of `pex_interval`.

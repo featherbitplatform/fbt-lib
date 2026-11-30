@@ -894,11 +894,11 @@ impl Actor {
     /// one peer connected for `Settings::metadata_peer_grace` that never
     /// offered `ut_metadata`, so useless peers cannot stall the fetch.
     pub(super) fn close_useless_metadata_peer(&mut self, now: Instant) {
-        let s = &self.shared.settings;
+        let s = self.shared.connection_settings();
         if self.peers.len() < s.max_peers_per_torrent {
             return;
         }
-        let grace = s.metadata_peer_grace;
+        let grace = self.shared.settings.metadata_peer_grace;
         let useless = self
             .peers
             .iter()

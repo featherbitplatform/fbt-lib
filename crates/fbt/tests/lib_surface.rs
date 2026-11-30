@@ -3,13 +3,14 @@
 #![allow(dead_code, unused_imports, clippy::too_many_arguments)]
 
 use fbt::{
-    AddTorrent, Bitfield, BitfieldError, BlockRef, DEFAULT_DHT_BOOTSTRAP, DecodeError, DhtStats,
-    DisconnectReason, EncryptionPolicy, Event, EventMask, EventStream, FileEntry, FileLayout,
-    FileSlice, FsStorage, Info, InfoHashV1, InfoHashV2, InfoHashes, LayoutError, ListenError,
-    MAX_DISPLAY_CHARS, MAX_METADATA_SIZE, Magnet, MagnetError, MemStorage, Metainfo, MetainfoError,
-    ParseInfoHashError, PeerId, PeerSource, PieceLayout, Priority, RedirectPolicy, RelPath,
-    RemoveMode, Session, SessionError, Settings, Storage, TorrentHandle, TorrentSource,
-    TorrentState, TorrentStatus, TrackerConfig, TrackerError, Transport, display_safe,
+    AddTorrent, Bitfield, BitfieldError, BlockRef, ConnectionSettings, DEFAULT_DHT_BOOTSTRAP,
+    DecodeError, DhtStats, DisconnectReason, EncryptionPolicy, Event, EventMask, EventStream,
+    FileEntry, FileLayout, FileSlice, FsStorage, Info, InfoHashV1, InfoHashV2, InfoHashes,
+    LayoutError, ListenError, MAX_DISPLAY_CHARS, MAX_METADATA_SIZE, Magnet, MagnetError,
+    MemStorage, Metainfo, MetainfoError, ParseInfoHashError, PeerId, PeerSource, PieceLayout,
+    Priority, RedirectPolicy, RelPath, RemoveMode, Session, SessionError, Settings, Storage,
+    TorrentHandle, TorrentSource, TorrentState, TorrentStatus, TrackerConfig, TrackerError,
+    Transport, display_safe,
 };
 use fbt::{
     BlockReason, FileStatus, IpFilter, MoveMode, PeerStatus, QueueSettings, SeedLimits,
@@ -99,6 +100,7 @@ fn names(
     _: Option<QueueSettings>,
     _: Option<SeedLimits>,
     _: Option<NetworkSettings>,
+    _: Option<ConnectionSettings>,
 ) {
 }
 
@@ -341,6 +343,19 @@ async fn queue_methods(s: &Session, h: &TorrentHandle, e: &Event) {
     assert_eq!(conv.seed_limits(), limits);
     let _: SeedLimits = s.seed_limits();
     let _: Result<(), SessionError> = s.set_seed_limits(limits);
+    let conn = ConnectionSettings::new(3, 4, EncryptionPolicy::Forced, false);
+    let _: (usize, usize, EncryptionPolicy, bool) = (
+        conn.max_peers_global,
+        conn.max_peers_per_torrent,
+        conn.encryption,
+        conn.pex_enabled,
+    );
+    let _: bool = conn == ConnectionSettings::new(3, 4, EncryptionPolicy::Forced, false);
+    let mut conv = Settings::default();
+    conv.set_connection(conn);
+    assert_eq!(conv.connection(), conn);
+    let _: ConnectionSettings = s.connection_settings();
+    let _: Result<(), SessionError> = s.set_connection_settings(conn).await;
     let _: Result<(), SessionError> = h.set_auto_managed(true).await;
     let _: Result<(), SessionError> = h.set_queue_position(usize::MAX).await;
     let st = h.status();

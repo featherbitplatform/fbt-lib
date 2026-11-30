@@ -52,6 +52,11 @@ pub enum DisconnectReason {
     /// stack that no longer exists, so it is closed and the address is
     /// dialled again on the new stack.
     NetworkChanged,
+    /// The session's connection settings changed under it: the peer is over
+    /// a lowered limit or its connection is refused by the new encryption
+    /// policy. The address stays dialable; the redial (when it happens)
+    /// uses the new value.
+    SettingsChanged,
 }
 
 /// The pieces a remote announced, owned.

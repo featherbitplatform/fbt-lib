@@ -100,6 +100,21 @@ pub(crate) enum Cmd {
         close_tcp: bool,
         tx: oneshot::Sender<()>,
     },
+    /// The session's connection settings changed: close the peers the
+    /// encryption policy in effect refuses (plaintext under `Forced`, encrypted under
+    /// `Disabled`; `Preferred` closes nobody) and the peers beyond the
+    /// per-torrent and global limits (`keep`, the number of peers the
+    /// session allows this torrent to keep), reported with
+    /// [`DisconnectReason::SettingsChanged`](crate::DisconnectReason::SettingsChanged),
+    /// and answer once done. The answer is what makes the change safe: the
+    /// setter waits for every torrent before it returns.
+    ConnectionSettingsChanged {
+        /// The number of peers this torrent may keep under the global limit.
+        /// The torrent acts on the value in effect when it handles the
+        /// command, not on a copy from when the change was sent.
+        keep: usize,
+        tx: oneshot::Sender<()>,
+    },
     /// A new stack (generation `generation`) is installed: restart the DHT
     /// announcer and re-announce to the trackers and the DHT at once.
     NetworkReady(u64),
@@ -112,6 +127,9 @@ pub(crate) enum Cmd {
     PieceLayersKnown(oneshot::Sender<usize>),
     /// Tests: how many times the actor's status tick has run.
     StatusTicks(oneshot::Sender<u64>),
+    /// The number of peers this torrent holds a slot for now: connected
+    /// ones and connections still in their handshake, not the ones closing.
+    PeerCount(oneshot::Sender<usize>),
     /// An accepted connection whose handshake names this torrent.
     Incoming {
         /// Boxed: the MSE stream holds two RC4 states.
@@ -800,6 +818,16 @@ impl TorrentHandle {
         .await
     }
 
+    /// Tells the actor the session's connection settings changed; returns
+    /// once it closed the peers the new settings require.
+    pub(crate) async fn connection_settings_changed(
+        &self,
+        keep: usize,
+    ) -> Result<(), SessionError> {
+        self.call(|tx| Cmd::ConnectionSettingsChanged { keep, tx })
+            .await
+    }
+
     /// Tells the actor, without waiting, that stack `generation` is
     /// installed, so it re-announces. If its queue is full the command is
     /// sent from a task of its own, so the caller never waits.
@@ -850,6 +878,14 @@ impl TorrentHandle {
     #[doc(hidden)]
     pub async fn status_ticks(&self) -> u64 {
         self.call(Cmd::StatusTicks).await.unwrap_or(0)
+    }
+
+    /// The number of peers this torrent holds a slot for now (connected
+    /// ones and connections still in their handshake, not the ones
+    /// closing), read from the actor rather than a cached snapshot. The session asks for
+    /// it when it splits the global limit between torrents.
+    pub(crate) async fn peer_count(&self) -> usize {
+        self.call(Cmd::PeerCount).await.unwrap_or(0)
     }
 
     /// Asks the actor to stop; the receiver completes once it has.
