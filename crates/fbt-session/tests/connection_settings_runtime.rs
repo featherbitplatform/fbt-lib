@@ -498,6 +498,32 @@ async fn settings_changed_closes(ev: &mut EventStream, n: usize, d: Duration) ->
     out
 }
 
+/// Reads `ev` until `n` `PeerDisconnected` events with `SettingsChanged`
+/// arrived or `d` passed: the addresses closed, and the addresses of every
+/// `PeerConnected` seen on the way.
+async fn closes_and_connects(
+    ev: &mut EventStream,
+    n: usize,
+    d: Duration,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let mut closed = Vec::new();
+    let mut connected = Vec::new();
+    let end = tokio::time::Instant::now() + d;
+    while closed.len() < n {
+        match tokio::time::timeout_at(end, ev.recv()).await {
+            Ok(Some(Event::PeerDisconnected {
+                addr,
+                reason: DisconnectReason::SettingsChanged,
+                ..
+            })) => closed.push(addr),
+            Ok(Some(Event::PeerConnected { addr, .. })) => connected.push(addr),
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    (closed, connected)
+}
+
 /// Lowering the per-torrent limit closes the extra peers of a torrent,
 /// reported with `SettingsChanged`, though the global limit has room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -812,10 +838,16 @@ async fn a_lowered_limit_holds_against_dials_in_flight() {
         "a dial in flight became a peer over the lowered limit"
     );
     assert_eq!(hl.status().num_peers, 1, "the seed did not stay");
-    let mut closed = settings_changed_closes(&mut ev, 3, Duration::from_secs(5)).await;
+    let (mut closed, connected) = closes_and_connects(&mut ev, 3, Duration::from_secs(5)).await;
     closed.sort_unstable();
     addrs.sort_unstable();
     assert_eq!(closed, addrs, "the three dials were not the ones closed");
+    // Refused before their handshake ended: never reported as connected.
+    let refused_connected: Vec<_> = connected.iter().filter(|a| addrs.contains(a)).collect();
+    assert!(
+        refused_connected.is_empty(),
+        "a refused dial was reported connected: {refused_connected:?}"
+    );
     for c in closes {
         tokio::time::timeout(Duration::from_secs(5), c)
             .await
