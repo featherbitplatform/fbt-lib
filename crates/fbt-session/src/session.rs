@@ -1,7 +1,7 @@
 //! The session: torrent registry, peer listener, events and limits.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -23,7 +23,7 @@ use crate::disk::DiskPool;
 use crate::error::SessionError;
 use crate::event::{Event, EventMask, EventStream, ExternalIpSource, ProxyState};
 use crate::listener::ListenerState;
-use crate::net::{ExternalIp, ListenError, spawn_lsd_task, spawn_nat_task};
+use crate::net::{ExternalIp, ListenError, Prebound, prebind, spawn_lsd_task, spawn_nat_task};
 use crate::netstack::NetStack;
 use crate::proxy_health::{ProxyHealth, build_failed_state, classify, spawn as spawn_proxy_health};
 use crate::queue::{QueueEntry, QueueSettings, is_slow, plan, running_since};
@@ -817,6 +817,9 @@ impl SessionInner {
     /// (so two changes apply one after the other, and the shutdown never
     /// races one):
     ///
+    /// 0. With the listen addresses changed, bind the new ones strictly
+    ///    while the old stack still runs (the ones it holds itself wait for
+    ///    step 4): a failure returns before anything else happens.
     /// 1. Install a closed stack: from here no new dial, announce, web seed
     ///    request or datagram read uses the old one.
     /// 2. Shut the old stack down (its listeners, LSD, port mapping, DHT,
@@ -827,8 +830,10 @@ impl SessionInner {
     ///    [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged),
     ///    awaited as
     ///    [`set_ip_filter`](Session::set_ip_filter) awaits `filter_changed`.
-    /// 4. Build the new stack for the next generation on the addresses the
-    ///    old one had bound (so the listen ports stay) and install it.
+    /// 4. Build the new stack for the next generation and install it: on
+    ///    the new listen addresses (with the endpoints step 0 bound) when
+    ///    they changed, else on the addresses the old one had bound (so the
+    ///    listen ports stay).
     /// 5. Every torrent re-announces to its trackers and the DHT at once.
     ///
     /// The proxy is classified under the lock (F2): a proxy that is down or
@@ -917,12 +922,63 @@ impl SessionInner {
         // generation and is closed.
         let closed_generation = old.generation + 1;
         let generation = closed_generation + 1;
-        // The addresses the old stack had bound, so a rebuild keeps the
-        // listen ports (a closed stack has none, so fall back to the
-        // settings: the retry after a failed change rebinds them).
-        let mut addrs = old.local_addrs.clone();
-        if addrs.is_empty() {
-            addrs = self.shared.settings.listen_addrs.clone();
+        // The listen addresses changed: the CONFIGURED values are compared
+        // (a port of 0 stays 0, so the same value is never a change however
+        // the OS picked; a different order of the same addresses is one).
+        // The health path re-applies the stored value, so it never gets
+        // here with a change and never pre-binds.
+        let listen_changed = current.listen_addrs != net.listen_addrs;
+        // The addresses for the new stack: the new ones on a change of them;
+        // else the addresses the old stack had bound, so a rebuild keeps the
+        // listen ports (a closed stack has none, so fall back to the stored
+        // value: the retry after a failed change rebinds it).
+        let addrs = if listen_changed {
+            net.listen_addrs.clone()
+        } else if old.local_addrs.is_empty() {
+            current.listen_addrs.clone()
+        } else {
+            old.local_addrs.clone()
+        };
+        // 0. A change of the listen addresses binds them first, while the
+        // old stack still runs: one address that cannot be bound in full
+        // fails the change right here, with nothing touched (the same
+        // sockets, the same stored settings, the same proxy health, no peer
+        // closed). Two exceptions. An address whose IP could not be bound at
+        // all on the running stack (a listen error that is not UDP-only: an
+        // interface or family this host does not have, as `[::]` without
+        // IPv6 in the default list) is bound tolerantly, as at the start,
+        // so such a host can still move its port; a port in use or refused
+        // ("permission denied") is still refused there, and if nothing
+        // binds at all the change is refused.
+        // And an address the running stack holds (an explicit port kept
+        // from the old list) cannot be bound beside it: it is bound after
+        // the old stack is shut down, as every rebuild does. The pre-bound
+        // endpoints are locals: every return below drops them, so no port
+        // stays taken by a change that did not apply.
+        let bound: Vec<Prebound> = if listen_changed {
+            let applied = net.effective();
+            let bind_udp = relay.is_none() && applied.proxy.kind == ProxyKind::None;
+            // The IPs that could not be bound at all: a UDP-only error is
+            // a problem with a port, not with the host.
+            let degraded: Vec<IpAddr> = old
+                .listen_errors
+                .iter()
+                .filter(|e| !e.udp_only)
+                .map(|e| e.addr.ip())
+                .collect();
+            prebind(
+                &probe,
+                &applied,
+                &addrs,
+                &old.local_addrs,
+                &degraded,
+                bind_udp,
+            )?
+        } else {
+            Vec::new()
+        };
+        if self.shared.is_shutdown() {
+            return Err(SessionError::Shutdown);
         }
         // 1. A closed stack first: nothing more uses the old one.
         self.shared
@@ -952,10 +1008,11 @@ impl SessionInner {
             Some(assoc) => (ProxyState::Reachable, Some(assoc)),
             None => classify(&probe).await,
         };
-        let stack = match NetStack::build(
+        let stack = match NetStack::build_with(
             &self.shared.settings,
             &net,
             &addrs,
+            bound,
             kept_dht,
             generation,
             relay,
@@ -1143,11 +1200,13 @@ impl Session {
     }
 
     /// The network settings as the caller set them
-    /// ([`network_settings`](Self::network_settings)): the stored switches,
-    /// which the applied stack may differ from (the session runs
-    /// [`NetworkSettings::effective`] of it: an HTTP proxy carrying peers
-    /// turns outgoing uTP off in the stack only, and a proxy-only value has
-    /// every bypass off there).
+    /// ([`network_settings`](Self::network_settings)): the stored switches
+    /// and listen addresses, which the applied stack may differ from (the
+    /// session runs [`NetworkSettings::effective`] of it: an HTTP proxy
+    /// carrying peers turns outgoing uTP off in the stack only, and a
+    /// proxy-only value has every bypass off there). The listen addresses
+    /// are the ones asked for, a port of 0 included;
+    /// [`local_addrs`](Self::local_addrs) has the ones bound.
     pub fn network_settings(&self) -> NetworkSettings {
         self.inner.network()
     }
@@ -1166,23 +1225,68 @@ impl Session {
         self.inner.shared.proxy_health.state()
     }
 
-    /// Replaces the session's network settings (the proxy and the network
-    /// switches) at runtime, without a restart and without any direct
-    /// connection in between: the change installs a closed stack first, tears
-    /// the old one down, closes the connections of older generations (all of
-    /// them with [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
-    /// when the proxy changed),
-    /// then builds and installs the new stack on the addresses the old one
-    /// had bound (so the listen ports stay) and re-announces every torrent.
+    /// Replaces the session's network settings (the proxy, the network
+    /// switches and the listen addresses) at runtime, without a restart and
+    /// without any direct connection in between: the change installs a
+    /// closed stack first, tears the old one down, closes the connections of
+    /// older generations (all of them with
+    /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
+    /// when the proxy changed), then builds and installs the new stack and
+    /// re-announces every torrent. With the listen addresses unchanged the
+    /// new stack binds the addresses the old one had bound, so the listen
+    /// ports stay.
+    ///
+    /// A different [`listen_addrs`](NetworkSettings::listen_addrs) (compared
+    /// as asked for: a port of 0 stays 0, and a different order of the same
+    /// addresses is a change) is bound before anything else happens, every
+    /// address in full (TCP and, where the session uses UDP, UDP on the same
+    /// port; a port of 0 picks a free one, as at the start). If any of them
+    /// cannot be bound the change fails with [`SessionError::Bind`] and the
+    /// session keeps running as it was: the same sockets, the same stored
+    /// settings, the same proxy state, no peer closed. Two exceptions. An
+    /// address whose IP could not be bound at all on the running session
+    /// (one of [`listen_errors`](Self::listen_errors) that is not
+    /// [`udp_only`](crate::ListenError::udp_only): an interface or address
+    /// family the host does not have, such as `[::]` on a host without
+    /// IPv6) is bound as at the start: a failure is reported in
+    /// `listen_errors` again and does not fail the change, unless it is a
+    /// port in use or a permission denied (a problem with the port, not the
+    /// host: refused as anywhere else) or no address binds at all (then the
+    /// change fails with [`SessionError::Bind`] and nothing changes). And an address kept
+    /// from the old list with an explicit port, or overlapping one the
+    /// running session listens on (a wildcard and a specific address on the
+    /// same port), can only be bound once the old sockets are closed, as an
+    /// unchanged one is: a failure there is reported in `listen_errors`, and
+    /// if nothing binds at all the change takes the closed-stack path
+    /// described below. On success the old sockets close,
+    /// [`local_addrs`](Self::local_addrs) returns the new bound addresses,
+    /// the UPnP and NAT-PMP mappings move to the new port (the old ones are
+    /// removed), and every torrent announces the new port to its trackers
+    /// and the DHT. Connected TCP peers stay connected. What a port change
+    /// cannot keep: uTP connections (their UDP socket is replaced) are closed
+    /// with [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
+    /// and may be redialled, as on every rebuild; the DHT node restarts on
+    /// the new port with its routing state restored; and a peer already
+    /// connected keeps the old port in what it was told (the extension
+    /// handshake is not sent again).
+    ///
     /// The proxy is classified for the new stack (F2), so a proxy that is
     /// down or will not relay UDP does not fail the change; the new state is
     /// reported through [`proxy_state`](Self::proxy_state) and, when it
     /// differs, [`Event::ProxyStateChanged`].
     ///
+    /// `net` replaces the whole value, listen addresses included: start
+    /// from [`network_settings`](Self::network_settings) and change what you
+    /// need. [`NetworkSettings::default`] (or a value deserialised from a
+    /// payload without `listen_addrs`) carries the default listen
+    /// addresses, so passing it moves the listeners there.
+    ///
     /// Fails with [`SessionError::InvalidSettings`] (the proxy's own
-    /// [`validate`](fbt_net::proxy::ProxyConfig::validate), or a switch
-    /// combination the session cannot work with) and with
-    /// [`SessionError::Shutdown`] once the session has shut down. Setting a
+    /// [`validate`](fbt_net::proxy::ProxyConfig::validate), an empty or
+    /// repeated listen address, as for [`Settings::listen_addrs`], or a
+    /// switch combination the session cannot work with), with
+    /// [`SessionError::Bind`] for a new listen address that cannot be bound,
+    /// and with [`SessionError::Shutdown`] once the session has shut down. Setting a
     /// value equal to the current one is a no-op.
     ///
     /// A change that fails while building the new stack (a listen address
@@ -1610,8 +1714,11 @@ impl Session {
     }
 
     /// The addresses the peer listeners are bound to, in
-    /// [`Settings::listen_addrs`] order, without the ones that failed. A
-    /// runtime change rebinds the same addresses, so the ports stay.
+    /// [`NetworkSettings::listen_addrs`] order (as set at the start or by
+    /// [`set_network_settings`](Self::set_network_settings)), without the
+    /// ones that failed, with the port the OS picked where the setting asked
+    /// for 0. A runtime change that keeps the listen addresses rebinds the
+    /// same ports; one that changes them binds the new ones.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.inner.shared.net().local_addrs.clone()
     }

@@ -42,7 +42,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::SessionError;
 use crate::net::{
-    ListenError, LsdHub, bind_all, fallback_udp, start_dht, start_port_mapping, utp_for,
+    ListenError, LsdHub, Prebound, bind_all, fallback_udp, start_dht, start_port_mapping, utp_for,
     utp_sockets,
 };
 use crate::settings::{NetworkSettings, Settings};
@@ -151,8 +151,10 @@ impl NetStack {
 
     /// Builds the stack for `generation` as `net` says (through
     /// [`NetworkSettings::effective`]): binds `addrs` (the
-    /// addresses the previous stack had bound, or [`Settings::listen_addrs`]
-    /// at the session's start), opens the UDP side (the one socket of the
+    /// addresses the previous stack had bound, the stored
+    /// [`NetworkSettings::listen_addrs`] on a change of them or after a
+    /// failed change, or [`Settings::listen_addrs`] at the session's start),
+    /// opens the UDP side (the one socket of the
     /// SOCKS5 relay `relay` when given, else the shared sockets only when the
     /// session has no proxy: any proxy that does not relay UDP leaves no UDP
     /// socket at all), starts the DHT on `dht_state` (only when a UDP socket
@@ -165,6 +167,33 @@ impl NetStack {
         settings: &Settings,
         net: &NetworkSettings,
         addrs: &[SocketAddr],
+        dht_state: Option<Vec<u8>>,
+        generation: u64,
+        relay: Option<Socks5Udp>,
+    ) -> Result<NetStack, SessionError> {
+        Self::build_with(
+            settings,
+            net,
+            addrs,
+            Vec::new(),
+            dht_state,
+            generation,
+            relay,
+        )
+        .await
+    }
+
+    /// [`build`](Self::build) with some of `addrs` handled already:
+    /// `bound[i]` is what [`prebind`](crate::net::prebind) did with
+    /// `addrs[i]` before the previous stack was shut down (see
+    /// [`bind_all`]); the others are bound here, as `build` binds them.
+    /// Every endpoint of `bound` is dropped (its sockets closed) when the
+    /// build fails.
+    pub(crate) async fn build_with(
+        settings: &Settings,
+        net: &NetworkSettings,
+        addrs: &[SocketAddr],
+        bound: Vec<Prebound>,
         dht_state: Option<Vec<u8>>,
         generation: u64,
         relay: Option<Socks5Udp>,
@@ -183,7 +212,7 @@ impl NetStack {
         // binds the shared sockets; a relayed proxy's one socket comes from
         // its association instead.
         let bind_udp = relay.is_none() && effective.proxy.kind == ProxyKind::None;
-        let (endpoints, listen_errors) = bind_all(&effective, &applied, addrs, bind_udp).await?;
+        let (endpoints, listen_errors) = bind_all(&effective, &applied, addrs, bound, bind_udp)?;
         let local_addrs: Vec<SocketAddr> = endpoints.iter().map(|e| e.addr).collect();
         let relayed = relay.is_some();
         let udp: Vec<SharedUdpSocket> = match relay {
