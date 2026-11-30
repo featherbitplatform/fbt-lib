@@ -210,12 +210,14 @@ impl Storage for CancelAllocStorage {
 
 /// Memory storage that blocks every read until the test releases it: it
 /// occupies the session's only check slot.
+#[cfg(unix)]
 #[derive(Debug)]
 struct BlockingReadStorage {
     inner: MemStorage,
     release: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
 impl BlockingReadStorage {
     fn new(len: u64) -> Self {
         BlockingReadStorage {
@@ -229,6 +231,7 @@ impl BlockingReadStorage {
     }
 }
 
+#[cfg(unix)]
 impl Storage for BlockingReadStorage {
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let end = std::time::Instant::now() + Duration::from_secs(30);
@@ -510,6 +513,31 @@ async fn allocation_applies_to_torrents_added_after_the_change() {
         meta.blocks(),
         size
     );
+
+    // Back to Sparse: a torrent added after the switch is not allocated.
+    session
+        .set_disk_settings(DiskSettings::new(64 * MIB, AllocationMode::Sparse, false))
+        .await
+        .unwrap();
+    let (m_c, _pc) = make_torrent(&[("c", size as usize)], piece_len as u32);
+    let dir_c = tempfile::tempdir().unwrap();
+    let h_c = session
+        .add_torrent(AddTorrent::new(m_c, dir_c.path().to_path_buf()))
+        .await
+        .unwrap();
+    assert!(
+        wait_state(&h_c, |s| *s == TorrentState::Downloading, T).await,
+        "never Downloading"
+    );
+    let path_c = dir_c.path().join("torrent/c");
+    if path_c.exists() {
+        let meta = std::fs::metadata(&path_c).unwrap();
+        assert!(
+            meta.blocks() * 512 < size,
+            "a Sparse torrent's file is not allocated: blocks {}",
+            meta.blocks()
+        );
+    }
 
     session.shutdown().await;
 }
