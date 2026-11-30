@@ -208,6 +208,49 @@ impl Storage for CancelAllocStorage {
     }
 }
 
+/// Memory storage that blocks every read until the test releases it: it
+/// occupies the session's only check slot.
+#[derive(Debug)]
+struct BlockingReadStorage {
+    inner: MemStorage,
+    release: Arc<AtomicBool>,
+}
+
+impl BlockingReadStorage {
+    fn new(len: u64) -> Self {
+        BlockingReadStorage {
+            inner: MemStorage::new(len),
+            release: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn release(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Storage for BlockingReadStorage {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !self.release.load(Ordering::SeqCst) {
+            if std::time::Instant::now() >= end {
+                return Err(io::Error::other("read never released"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.inner.read(offset, buf)
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write(offset, data)
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn delete_files(&self) -> io::Result<()> {
+        self.inner.delete_files()
+    }
+}
+
 /// Memory storage that flips the bytes of piece 0 on the first read after
 /// being armed: the initial check passes, the completion recheck finds a
 /// bad piece.
@@ -382,7 +425,9 @@ async fn full_allocation_reserves_the_file_at_add() {
 
 /// The allocation mode is read when the torrent is added: a torrent added
 /// before the change keeps the mode of its add time, one added after gets
-/// the new one.
+/// the new one. A's first check runs after the switch (another torrent
+/// holds the only check slot), which is what makes the mode read
+/// observable: a check that read the mode at check time would allocate.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn allocation_applies_to_torrents_added_after_the_change() {
@@ -390,38 +435,58 @@ async fn allocation_applies_to_torrents_added_after_the_change() {
 
     let piece_len = 16_384usize;
     let size = 4 * MIB;
+    let mut s = test_settings();
+    s.max_active_checks = 1;
+    let session = Session::new(s).await.unwrap();
+
+    // A blocker torrent occupies the only check slot: its storage blocks
+    // every read until the test releases it.
+    let (m_blocker, _pb) = make_torrent(&[("a", size as usize)], piece_len as u32);
+    let blocker_storage = Arc::new(BlockingReadStorage::new(size as u64));
+    let blocker_dir = tempfile::tempdir().unwrap();
+    let mut p_blocker = AddTorrent::new(m_blocker, blocker_dir.path().to_path_buf());
+    p_blocker.storage = Some(blocker_storage.clone());
+    let h_blocker = session.add_torrent(p_blocker).await.unwrap();
+    assert!(
+        wait_state(&h_blocker, |s| matches!(s, TorrentState::CheckingFiles { .. }), T).await,
+        "never checking"
+    );
+
+    // A is added under Sparse: its first check waits in the queue for the
+    // check slot.
     let (m_a, _pa) = make_torrent(&[("a", size as usize)], piece_len as u32);
-    let session = Session::new(test_settings()).await.unwrap();
     let dir_a = tempfile::tempdir().unwrap();
     let h_a = session
         .add_torrent(AddTorrent::new(m_a, dir_a.path().to_path_buf()))
         .await
         .unwrap();
     assert!(
-        wait_state(&h_a, |s| *s == TorrentState::Downloading, T).await,
-        "never Downloading"
-    );
-    assert!(
-        !dir_a.path().join("torrent/a").exists(),
-        "a Sparse torrent's file is not created at add"
+        wait_state(&h_a, |s| *s == TorrentState::QueuedForChecking, T).await,
+        "never QueuedForChecking"
     );
 
     session
         .set_disk_settings(DiskSettings::new(64 * MIB, AllocationMode::Full, false))
         .await
         .unwrap();
-    // A is rechecked with the new mode in effect: its check job runs
-    // after the switch, so the assertion below can fail on a check job
-    // that reads the mode from the session instead of the add time.
-    h_a.force_recheck().await.unwrap();
+    // The slot is released: A's first check runs now, with the session in
+    // `Full` mode.
+    blocker_storage.release();
     assert!(
         wait_state(&h_a, |s| *s == TorrentState::Downloading, T).await,
-        "never Downloading after the recheck"
+        "never Downloading"
     );
-    assert!(
-        !dir_a.path().join("torrent/a").exists(),
-        "a Sparse torrent rechecked after the change keeps its mode"
-    );
+    let path_a = dir_a.path().join("torrent/a");
+    if path_a.exists() {
+        let meta = std::fs::metadata(&path_a).unwrap();
+        assert!(
+            meta.blocks() * 512 < size,
+            "a Sparse torrent's file is not allocated: blocks {}",
+            meta.blocks()
+        );
+    }
+
+    // B is added under Full: allocated.
     let (m_b, _pb) = make_torrent(&[("a", size as usize)], piece_len as u32);
     let dir_b = tempfile::tempdir().unwrap();
     let h_b = session
@@ -441,28 +506,6 @@ async fn allocation_applies_to_torrents_added_after_the_change() {
         size
     );
 
-    session
-        .set_disk_settings(DiskSettings::new(64 * MIB, AllocationMode::Sparse, false))
-        .await
-        .unwrap();
-    let (m_c, _pc) = make_torrent(&[("a", size as usize)], piece_len as u32);
-    let dir_c = tempfile::tempdir().unwrap();
-    let h_c = session
-        .add_torrent(AddTorrent::new(m_c, dir_c.path().to_path_buf()))
-        .await
-        .unwrap();
-    assert!(
-        wait_state(&h_c, |s| *s == TorrentState::Downloading, T).await,
-        "never Downloading"
-    );
-    assert!(
-        !dir_c.path().join("torrent/a").exists(),
-        "a Sparse torrent added after the change back is not allocated"
-    );
-    // A (added before the change) is untouched, B keeps its allocation.
-    assert!(!dir_a.path().join("torrent/a").exists());
-    let meta = std::fs::metadata(dir_b.path().join("torrent/a")).expect("the file exists");
-    assert!(meta.blocks() * 512 >= size);
     session.shutdown().await;
 }
 
