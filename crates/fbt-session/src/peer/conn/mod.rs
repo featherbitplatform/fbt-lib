@@ -21,20 +21,18 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fbt_core::audit;
 use fbt_core::{BLOCK_SIZE, Bitfield, BlockRef, PeerId, PieceLayout};
-use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp};
+use fbt_net::proxy::{ProxyConfig, ProxyKind, ProxyTarget, connect_tcp_from};
 use fbt_utp::{UtpError, UtpSocket};
 use fbt_wire::{
     CryptoMethods, Handshake, HandshakeError, MseStream, Reserved, WireError, initiate,
     read_handshake, write_handshake,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -84,6 +82,79 @@ fn max_frame(num_pieces: Option<u32>) -> u32 {
     })
 }
 
+/// What the session knows of its peer tasks' lifetimes: how many still hold
+/// a connection (or a dial) open, and a signal that ends every task of an
+/// older network stack at once. Cheap to clone; one per session.
+#[derive(Debug, Clone)]
+pub(crate) struct PeerLife {
+    /// Peer tasks whose connection or dial is still open.
+    pub open: Arc<watch::Sender<usize>>,
+    /// Tasks stamped with a network generation below this value drop their
+    /// connection now, whatever they are doing (a write the remote never
+    /// reads included), and report [`DisconnectReason::NetworkChanged`].
+    kill: Arc<watch::Sender<u64>>,
+}
+
+impl PeerLife {
+    pub(crate) fn new() -> PeerLife {
+        PeerLife {
+            open: Arc::new(watch::channel(0).0),
+            kill: Arc::new(watch::channel(0).0),
+        }
+    }
+
+    /// Ends every peer task of a network generation below `generation` at
+    /// once (see [`kill`](Self::kill)).
+    pub(crate) fn kill_below(&self, generation: u64) {
+        self.kill.send_if_modified(|k| {
+            let raise = *k < generation;
+            if raise {
+                *k = generation;
+            }
+            raise
+        });
+    }
+
+    /// Spawns a peer task running `task` for a connection of network
+    /// generation `generation`: counted in [`open`](Self::open) while it
+    /// runs, and dropped (its connection with it) when
+    /// [`kill_below`](Self::kill_below) passes its generation, after which
+    /// it reports [`DisconnectReason::NetworkChanged`] through `ctx` as any
+    /// ended task does. The count goes down once the connection is dropped,
+    /// before that report.
+    fn spawn<F>(&self, ctx: PeerCtx, generation: u64, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let open = Arc::clone(&self.open);
+        open.send_modify(|n| *n = n.saturating_add(1));
+        let mut kill = self.kill.subscribe();
+        tokio::spawn(async move {
+            let killed = {
+                let _open = OpenGuard(open);
+                tokio::select! {
+                    biased;
+                    k = kill.wait_for(|k| *k > generation) => k.is_ok(),
+                    () = task => false,
+                }
+                // `task` (and its connection) is dropped here, then the guard.
+            };
+            if killed {
+                report(&ctx, DisconnectReason::NetworkChanged, Vec::new(), None).await;
+            }
+        });
+    }
+}
+
+/// Counts one open peer task down when dropped.
+struct OpenGuard(Arc<watch::Sender<usize>>);
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
 /// Everything a peer task needs from its torrent.
 #[derive(Debug, Clone)]
 pub(crate) struct PeerCtx {
@@ -123,6 +194,13 @@ pub(crate) struct PeerCtx {
     /// peers through (or none); `proxy_peers` and `kind` decide whether a
     /// TCP dial goes through it.
     pub proxy: ProxyConfig,
+    /// The local addresses [`net_generation`](Self::net_generation)'s stack
+    /// dials from ([`NetworkSettings::bind`](crate::NetworkSettings::bind)):
+    /// every TCP dial, to the peer or to the proxy, leaves from the address
+    /// of its family, and a family without one is not dialled.
+    pub bind: Option<Vec<IpAddr>>,
+    /// The session's peer task lifetimes (see [`PeerLife`]).
+    pub life: PeerLife,
     /// The session's proxy health: a proxied dial reports what it saw, so a
     /// proxy that is down or refuses login is noticed from a peer dial too.
     pub health: Arc<ProxyHealth>,
@@ -150,7 +228,9 @@ pub(crate) fn spawn_outgoing(
     utp: Option<UtpSocket>,
 ) -> mpsc::Sender<PeerCommand> {
     let (tx, rx) = mpsc::channel(command_queue(&ctx.settings));
-    tokio::spawn(async move {
+    let life = ctx.life.clone();
+    let (report_ctx, generation) = (ctx.clone(), ctx.net_generation);
+    life.spawn(report_ctx, generation, async move {
         // The stack this dial read: a change to a newer one before the
         // transport opens (or during a handshake) drops the stream and
         // reports `NetworkChanged`, so a connection is never finished on a
@@ -262,10 +342,11 @@ async fn connect(
     match transport {
         Transport::Tcp if proxied(&ctx.proxy) => {
             // The proxy dial, negotiation and reply share the timeout.
-            match connect_tcp(
+            match connect_tcp_from(
                 &ctx.proxy,
                 ProxyTarget::Addr(addr),
                 settings.connect_timeout,
+                ctx.bind.as_deref(),
             )
             .await
             {
@@ -287,11 +368,12 @@ async fn connect(
             }
         }
         Transport::Tcp => {
-            // The one direct TCP dial the session makes for a peer: recorded
-            // where it leaves the host (the proxied arm records the proxy's
-            // address instead).
-            audit::record(audit::Outbound::TcpConnect(addr));
-            match timeout(settings.connect_timeout, TcpStream::connect(addr)).await {
+            // The one direct TCP dial the session makes for a peer, from the
+            // stack's bind address of its family: the helper records it where
+            // it leaves the host (the proxied arm records the proxy's address
+            // instead), and records nothing for a family it does not dial.
+            let dial = fbt_net::tcp::connect(addr, ctx.bind.as_deref());
+            match timeout(settings.connect_timeout, dial).await {
                 Ok(Ok(s)) => Ok(PeerTransport::Tcp(s)),
                 Ok(Err(e)) => Err((io(e.to_string()), true)),
                 Err(_) => Err((io("connect timed out".to_owned()), true)),
@@ -338,7 +420,13 @@ pub(crate) fn spawn_incoming(
     ctx: PeerCtx,
 ) -> mpsc::Sender<PeerCommand> {
     let (tx, rx) = mpsc::channel(command_queue(&ctx.settings));
-    tokio::spawn(run_peer(stream, Some(remote), addr, ctx, rx));
+    let life = ctx.life.clone();
+    let (report_ctx, generation) = (ctx.clone(), ctx.net_generation);
+    life.spawn(
+        report_ctx,
+        generation,
+        run_peer(stream, Some(remote), addr, ctx, rx),
+    );
     tx
 }
 

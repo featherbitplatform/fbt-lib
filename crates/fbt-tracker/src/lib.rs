@@ -105,9 +105,28 @@ impl TrackerClient {
     /// connection still holds from before: the session calls it when it replaces the stack this
     /// client belongs to, because hyper-util finishes a losing connect in a task the session's
     /// own handles cannot abort (N3). A refused request fails with an IO error rather than
-    /// reaching the network. UDP is unaffected: its sockets belong to the stack being torn down.
+    /// reaching the network. New UDP requests are not refused: their sockets belong to the
+    /// stack being torn down.
+    ///
+    /// A request already in flight on this client (an announce, a scrape or a web seed fetch,
+    /// HTTP or UDP) stops too, its sockets dropped, and fails with an IO error of kind
+    /// `NotConnected`: nothing of a replaced stack keeps sending once it is closed.
     pub fn close(&self) {
         self.inner.http.close();
+    }
+
+    /// Runs `fut` until it ends or [`close`](Self::close) is called, whichever is first.
+    async fn unless_closed<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, TrackerError>>,
+    ) -> Result<T, TrackerError> {
+        match self.inner.http.closed().or_closed(fut).await {
+            Some(r) => r,
+            None => Err(TrackerError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the stack this request belongs to was replaced",
+            ))),
+        }
     }
 
     /// Whether [`close`](Self::close) was called on this client (or on a clone of it): every
@@ -128,11 +147,14 @@ impl TrackerClient {
             .split_once("://")
             .map(|(s, _)| s.to_ascii_lowercase())
             .ok_or_else(|| TrackerError::InvalidUrl("missing scheme".to_owned()))?;
-        match scheme.as_str() {
-            "http" | "https" => self.inner.http.announce(url, req).await,
-            "udp" => self.inner.udp.announce(url, req).await,
-            other => Err(TrackerError::UnsupportedScheme(other.to_owned())),
-        }
+        self.unless_closed(async {
+            match scheme.as_str() {
+                "http" | "https" => self.inner.http.announce(url, req).await,
+                "udp" => self.inner.udp.announce(url, req).await,
+                other => Err(TrackerError::UnsupportedScheme(other.to_owned())),
+            }
+        })
+        .await
     }
 
     /// Fetches the bytes `range` of `url` (a BEP 19 web seed's file) with
@@ -171,7 +193,8 @@ impl TrackerClient {
         range: Range<u64>,
         policy: RedirectPolicy,
     ) -> Result<Bytes, TrackerError> {
-        self.inner.http.fetch_range(url, range, None, policy).await
+        self.unless_closed(self.inner.http.fetch_range(url, range, None, policy))
+            .await
     }
 
     /// [`fetch_range`](Self::fetch_range) with the body paced by `pace`
@@ -185,9 +208,7 @@ impl TrackerClient {
         pace: &dyn RangePace,
         policy: RedirectPolicy,
     ) -> Result<Bytes, TrackerError> {
-        self.inner
-            .http
-            .fetch_range(url, range, Some(pace), policy)
+        self.unless_closed(self.inner.http.fetch_range(url, range, Some(pace), policy))
             .await
     }
 
@@ -213,18 +234,21 @@ impl TrackerClient {
             .split_once("://")
             .map(|(s, _)| s.to_ascii_lowercase())
             .ok_or_else(|| TrackerError::InvalidUrl("missing scheme".to_owned()))?;
-        match scheme.as_str() {
-            "http" | "https" => {
-                let scrape = scrape::scrape_url(url)?;
-                if hashes.is_empty() {
-                    return Ok(Vec::new());
+        self.unless_closed(async {
+            match scheme.as_str() {
+                "http" | "https" => {
+                    let scrape = scrape::scrape_url(url)?;
+                    if hashes.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    self.inner.http.scrape(&scrape, hashes).await
                 }
-                self.inner.http.scrape(&scrape, hashes).await
+                "udp" if hashes.is_empty() => Ok(Vec::new()),
+                "udp" => self.inner.udp.scrape(url, hashes).await,
+                other => Err(TrackerError::UnsupportedScheme(other.to_owned())),
             }
-            "udp" if hashes.is_empty() => Ok(Vec::new()),
-            "udp" => self.inner.udp.scrape(url, hashes).await,
-            other => Err(TrackerError::UnsupportedScheme(other.to_owned())),
-        }
+        })
+        .await
     }
 }
 

@@ -126,6 +126,8 @@ fn start_hashes(
         net_generation: 1,
         net_changed,
         proxy: fbt_net::proxy::ProxyConfig::default(),
+        bind: None,
+        life: crate::peer::conn::PeerLife::new(),
         health: crate::proxy_health::ProxyHealth::new(
             crate::event::ProxyState::NotSet,
             tokio::sync::broadcast::channel(1).0,
@@ -1349,6 +1351,8 @@ fn direct(settings: Settings, down: u64, up: u64) -> Direct {
         net_generation: 1,
         net_changed,
         proxy: fbt_net::proxy::ProxyConfig::default(),
+        bind: None,
+        life: crate::peer::conn::PeerLife::new(),
         health: crate::proxy_health::ProxyHealth::new(
             crate::event::ProxyState::NotSet,
             tokio::sync::broadcast::channel(1).0,
@@ -2031,6 +2035,8 @@ fn dial_ctx(
         net_generation,
         net_changed,
         proxy: fbt_net::proxy::ProxyConfig::default(),
+        bind: None,
+        life: crate::peer::conn::PeerLife::new(),
         health: crate::proxy_health::ProxyHealth::new(
             crate::event::ProxyState::NotSet,
             tokio::sync::broadcast::channel(1).0,

@@ -959,3 +959,89 @@ fn minimum_rate_after_the_grace() {
     assert!(too_slow(at_min - 1, later));
     assert!(too_slow(1, later));
 }
+
+/// `close` ends a request already in flight: an announce whose tracker
+/// accepted the connection and never answers fails at once with
+/// `NotConnected`, and its connection is closed (the tracker reads 0), long
+/// before the request's own timeout.
+#[tokio::test]
+async fn close_ends_a_request_in_flight() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        let mut buf = [0u8; 1024];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = closed_tx.send(());
+    });
+    // The default `http_timeout` (30 s) is far beyond the deadlines below.
+    let client = client();
+    let url = format!("http://{addr}/announce");
+    let req = request();
+    let announce = client.announce(&url, &req);
+    let mut announce = std::pin::pin!(announce);
+    // Run the announce until the tracker has its connection.
+    tokio::select! {
+        _ = accepted_rx => {}
+        r = &mut announce => panic!("the announce ended early: {r:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("never connected"),
+    }
+    client.close();
+    match tokio::time::timeout(Duration::from_secs(2), announce).await {
+        Ok(Err(TrackerError::Io(e))) => assert_eq!(e.kind(), std::io::ErrorKind::NotConnected),
+        other => panic!("the announce in flight was not ended: {other:?}"),
+    }
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("the connection of the request in flight stayed open")
+        .unwrap();
+}
+
+/// `close` ends a connect in its TLS phase: the TCP connection to an HTTPS
+/// tracker is up and the server never answers the ClientHello. The request
+/// is left running (as hyper-util's pool leaves a losing connect running in
+/// the background), and closing the client must still close the connection
+/// within 2 s, long before the 30 s request timeout.
+#[cfg(any(feature = "tls-ring", feature = "tls-rustcrypto"))]
+#[tokio::test]
+async fn close_ends_a_connect_in_its_tls_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        // Read the ClientHello and everything after it, answer nothing.
+        let mut buf = [0u8; 1024];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = closed_tx.send(());
+    });
+    let http = Arc::new(HttpClient::new(&TrackerConfig::default(), None).unwrap());
+    let url = format!("https://{addr}/announce");
+    let running = Arc::clone(&http);
+    let request = tokio::spawn(async move { running.announce(&url, &request()).await });
+    tokio::time::timeout(Duration::from_secs(10), accepted_rx)
+        .await
+        .expect("never connected")
+        .unwrap();
+    http.close();
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("the TLS handshake outlived close")
+        .unwrap();
+    request.abort();
+}

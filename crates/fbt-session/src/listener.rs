@@ -286,10 +286,12 @@ pub(crate) fn spawn(
             let mut stop = stop.clone();
             tokio::spawn(async move {
                 tokio::select! {
-                    () = route(PeerTransport::Tcp(stream), addr, generation, &session, &shared) => {}
+                    // The stop first: no last poll of the handshake after it.
+                    biased;
                     _ = stop.changed() => {
                         debug!(%addr, "incoming connection dropped with its stack");
                     }
+                    () = route(PeerTransport::Tcp(stream), addr, generation, &session, &shared) => {}
                 }
                 drop(permit);
             });
@@ -336,10 +338,12 @@ pub(crate) fn spawn_utp(
             let mut stop = stop.clone();
             tokio::spawn(async move {
                 tokio::select! {
-                    () = route(PeerTransport::Utp(stream), addr, generation, &session, &shared) => {}
+                    // The stop first: no last poll of the handshake after it.
+                    biased;
                     _ = stop.changed() => {
                         debug!(%addr, "incoming connection dropped with its stack");
                     }
+                    () = route(PeerTransport::Utp(stream), addr, generation, &session, &shared) => {}
                 }
                 drop(permit);
             });
