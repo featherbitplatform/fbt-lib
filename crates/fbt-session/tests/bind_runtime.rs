@@ -530,11 +530,8 @@ async fn a_bound_change_that_fails_to_build_stays_bound() {
         .set_network_settings(net.clone())
         .await
         .expect_err("the build with an IPv4 relay and no IPv4 bind address succeeded");
-    assert_eq!(
-        l.session.network_settings(),
-        net,
-        "the failed bound value was not stored"
-    );
+    // Whether the value was stored is checked last: what matters first is
+    // that nothing left unbound.
 
     // From the change on (its own proxy dial and association included):
     // wait for a health retry, then watch on.
@@ -565,7 +562,7 @@ async fn a_bound_change_that_fails_to_build_stays_bound() {
     assert_eq!(
         l.session.network_settings(),
         net,
-        "the stored value changed"
+        "the failed bound value was not stored"
     );
     l.session.shutdown().await;
     seed.shutdown().await;
