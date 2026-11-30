@@ -360,6 +360,18 @@
 //! [`Session::set_seed_limits`] ([`SeedLimits`]): an auto-managed seed that
 //! reaches [`Settings::seed_ratio_limit`] or [`Settings::seed_time_limit`]
 //! pauses, stops being auto-managed and emits [`Event::SeedLimitReached`].
+//! Connection limits, the encryption policy and PEX change at runtime with
+//! [`Session::set_connection_settings`] ([`ConnectionSettings`]): the two
+//! limits admit new peers at once, a torrent over a lowered limit closes
+//! the excess (reported with
+//! [`DisconnectReason::SettingsChanged`]), the encryption policy is used by
+//! every handshake started after the change (`Forced` closes plaintext
+//! peers, `Disabled` closes encrypted ones, `Preferred` closes nobody),
+//! and turning PEX off stops the exchange while turning it back on resumes
+//! it at the next PEX interval. `Settings::connection` and
+//! `Settings::set_connection` convert to and from the flat
+//! [`Settings::max_peers_global`], [`Settings::max_peers_per_torrent`],
+//! [`Settings::encryption`] and [`Settings::pex_enabled`] fields.
 //!
 //! # Moving, renaming and skipped files
 //!
@@ -488,16 +500,16 @@ pub use fbt_metainfo::{
 };
 pub use fbt_session::storage::{FileStamp, FsStorage, MemStorage, Storage};
 pub use fbt_session::{
-    AddTorrent, BlockReason, CacheStats, ChokingAlgorithm, DEFAULT_DHT_BOOTSTRAP, DhtError,
-    DhtSamples, DhtScrape, DhtStats, DisconnectReason, EncryptionPolicy, Event, EventMask,
-    EventStream, ExternalIpSource, FileReader, FileStatus, IpFilter, ListenError,
-    MAX_IP_FILTER_RANGES, MAX_METADATA_SIZE, MAX_RESUME_BYTES, MAX_RESUME_ITEMS, MAX_RESUME_PEERS,
-    MAX_SESSION_TORRENTS, MapMethod, MapProtocol, MixedMode, MoveMode, MutableItem,
-    NetworkSettings, NodeId, NodeInfo, PeerClassLimits, PeerSource, PeerStatus, Priority,
-    ProxyConfig, ProxyError, ProxyKind, ProxyState, QueueSettings, RateLimit, ReadAhead,
-    RemoveMode, ResumeError, SeedChokingAlgorithm, SeedLimits, Session, SessionError, SessionState,
-    Settings, StorageError, StreamError, TorrentHandle, TorrentSource, TorrentState, TorrentStatus,
-    TrackerStatus, Transport,
+    AddTorrent, BlockReason, CacheStats, ChokingAlgorithm, ConnectionSettings,
+    DEFAULT_DHT_BOOTSTRAP, DhtError, DhtSamples, DhtScrape, DhtStats, DisconnectReason,
+    EncryptionPolicy, Event, EventMask, EventStream, ExternalIpSource, FileReader, FileStatus,
+    IpFilter, ListenError, MAX_IP_FILTER_RANGES, MAX_METADATA_SIZE, MAX_RESUME_BYTES,
+    MAX_RESUME_ITEMS, MAX_RESUME_PEERS, MAX_SESSION_TORRENTS, MapMethod, MapProtocol, MixedMode,
+    MoveMode, MutableItem, NetworkSettings, NodeId, NodeInfo, PeerClassLimits, PeerSource,
+    PeerStatus, Priority, ProxyConfig, ProxyError, ProxyKind, ProxyState, QueueSettings, RateLimit,
+    ReadAhead, RemoveMode, ResumeError, SeedChokingAlgorithm, SeedLimits, Session, SessionError,
+    SessionState, Settings, StorageError, StreamError, TorrentHandle, TorrentSource, TorrentState,
+    TorrentStatus, TrackerStatus, Transport,
 };
 pub use fbt_tracker::{RedirectPolicy, TrackerConfig, TrackerError};
 

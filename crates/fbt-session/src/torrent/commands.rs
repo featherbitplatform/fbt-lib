@@ -171,6 +171,15 @@ impl Actor {
                 self.on_network_changed(generation, close_tcp);
                 let _ = tx.send(());
             }
+            Cmd::ConnectionSettingsChanged {
+                current,
+                new,
+                keep,
+                tx,
+            } => {
+                self.on_connection_settings_changed(current, new, keep);
+                let _ = tx.send(());
+            }
             Cmd::NetworkReady(generation) => {
                 self.on_network_ready(generation);
             }
@@ -190,6 +199,14 @@ impl Actor {
             }
             Cmd::StatusTicks(tx) => {
                 let _ = tx.send(self.status_ticks);
+            }
+            Cmd::PeerCount(tx) => {
+                let n = self
+                    .peers
+                    .values()
+                    .filter(|p| p.connected && p.tx.is_some())
+                    .count();
+                let _ = tx.send(n);
             }
             Cmd::Shutdown(tx) => {
                 let _ = self.stop(None).await;

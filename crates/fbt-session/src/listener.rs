@@ -89,6 +89,13 @@ pub(crate) struct ListenerState {
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     /// Throttles the reports of refused connections.
     blocked_reports: Mutex<BlockedReports>,
+    /// The permits the semaphore holds in total (available plus the ones
+    /// in flight), kept in step by [`set_pending_limit`] and by the
+    /// forgetting of a permit that comes back.
+    installed: Mutex<usize>,
+    /// Permits that could not be forgotten when the limit was lowered
+    /// (held by in-flight handshakes); forgotten as they come back.
+    forget_debt: Mutex<usize>,
 }
 
 impl ListenerState {
@@ -98,6 +105,44 @@ impl ListenerState {
             pending: Arc::new(Semaphore::new(permits)),
             per_ip: Mutex::new(HashMap::new()),
             blocked_reports: Mutex::new(BlockedReports::default()),
+            installed: Mutex::new(permits),
+            forget_debt: Mutex::new(0),
+        }
+    }
+
+    /// Makes the pending-handshake semaphore follow the global limit:
+    /// permits are added when it rises, and forgotten when it falls (the
+    /// ones held by in-flight handshakes are forgotten as they come back).
+    /// Never blocks.
+    pub(crate) fn set_pending_limit(&self, limit: usize) {
+        let permits = limit.clamp(1, Semaphore::MAX_PERMITS);
+        let installed = *self
+            .installed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if permits == installed {
+            return;
+        }
+        if permits > installed {
+            self.pending.add_permits(permits - installed);
+            *self
+                .installed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = permits;
+            *self
+                .forget_debt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = 0;
+        } else {
+            let reduced = self.pending.forget_permits(installed - permits);
+            *self
+                .installed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = installed - reduced;
+            *self
+                .forget_debt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = (installed - permits) - reduced;
         }
     }
 
@@ -129,7 +174,7 @@ impl ListenerState {
         Some(PendingHandshake {
             state: Arc::clone(self),
             ip,
-            _permit: permit,
+            _permit: Some(permit),
         })
     }
 }
@@ -139,11 +184,15 @@ impl ListenerState {
 struct PendingHandshake {
     state: Arc<ListenerState>,
     ip: IpAddr,
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for PendingHandshake {
     fn drop(&mut self) {
+        // The owned permit releases at once: the semaphore gains one.
+        if let Some(permit) = self._permit.take() {
+            drop(permit);
+        }
         let mut map = self
             .state
             .per_ip
@@ -154,6 +203,24 @@ impl Drop for PendingHandshake {
             if *n == 0 {
                 map.remove(&self.ip);
             }
+        }
+        // A permit forgotten when the limit was lowered: the handshake that
+        // came back is forgotten too, so the total stays at the new limit.
+        let mut debt = self
+            .state
+            .forget_debt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *debt > 0 {
+            *debt -= 1;
+            drop(debt);
+            let mut installed = self
+                .state
+                .installed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *installed = installed.saturating_sub(1);
+            self.state.pending.forget_permits(1);
         }
     }
 }
@@ -342,7 +409,7 @@ async fn accept(
     session: &Weak<SessionInner>,
     shared: &Shared,
 ) -> Result<(PeerStream, Handshake), Refusal> {
-    let policy = shared.settings.encryption;
+    let policy = shared.connection_settings().encryption;
     let mut first = [0u8; 20];
     // A short read is a closed peer, not a classification.
     stream

@@ -28,7 +28,7 @@ use crate::netstack::NetStack;
 use crate::proxy_health::{ProxyHealth, build_failed_state, classify, spawn as spawn_proxy_health};
 use crate::queue::{QueueEntry, QueueSettings, is_slow, plan, running_since};
 use crate::resume::{ResumeError, ResumeState, SessionState, decode_resume};
-use crate::settings::{NetworkSettings, SeedLimits, Settings};
+use crate::settings::{ConnectionSettings, NetworkSettings, SeedLimits, Settings};
 use crate::status::TorrentStatus;
 use crate::storage::cache::{CacheBudget, CacheStats};
 use crate::storage::{FsStorage, Storage};
@@ -241,6 +241,9 @@ pub(crate) struct Shared {
     pub queue_dirty: Notify,
     /// The seeding limits ([`Session::set_seed_limits`]).
     pub seed_limits: Mutex<SeedLimits>,
+    /// The connection limits, the encryption policy and the PEX switch
+    /// ([`Session::set_connection_settings`]).
+    pub connection: Mutex<ConnectionSettings>,
 }
 
 /// BEP 55 holepunch messages handled, over every torrent of the session.
@@ -350,6 +353,14 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The connection settings' current value.
+    pub(crate) fn connection_settings(&self) -> ConnectionSettings {
+        *self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A `Shared` for unit tests of the torrent actors and the session helpers:
@@ -363,6 +374,7 @@ impl Shared {
         let proxy_health =
             ProxyHealth::new(ProxyState::NotSet, events.clone(), net_gen.subscribe());
         let seed_limits = settings.seed_limits();
+        let connection = settings.connection();
         Arc::new(Shared {
             settings: Arc::new(settings),
             peer_id: PeerId::generate(),
@@ -383,6 +395,7 @@ impl Shared {
             queue: Mutex::new(QueueSettings::default()),
             queue_dirty: Notify::new(),
             seed_limits: Mutex::new(seed_limits),
+            connection: Mutex::new(connection),
         })
     }
 }
@@ -1069,6 +1082,7 @@ impl Session {
         let external_ip = Arc::new(ExternalIp::new(events.clone()));
         let queue = Mutex::new(settings.queue.clone());
         let seed_limits = Mutex::new(settings.seed_limits());
+        let connection = Mutex::new(settings.connection());
         // Everything a session sends with lives in one stack, built here as
         // generation 1. The proxy is classified first (F2), so `build` knows
         // whether to bind UDP (a relay that came back) or nothing (a proxy
@@ -1102,6 +1116,7 @@ impl Session {
             queue,
             queue_dirty: Notify::new(),
             seed_limits,
+            connection,
         });
         let inner = Arc::new(SessionInner {
             shared: Arc::clone(&shared),
@@ -1401,6 +1416,69 @@ impl Session {
     /// [`set_seed_limits`](Self::set_seed_limits).
     pub fn seed_limits(&self) -> SeedLimits {
         self.inner.shared.seed_limits()
+    }
+
+    /// Replaces the session's connection limits, encryption policy and PEX
+    /// switch at runtime, without a restart. The new value is used by every
+    /// handshake started after this returns, and by every dial and
+    /// admission that reads the limits; a torrent over a lowered per-torrent
+    /// or global limit closes the excess peers (reported with
+    /// [`DisconnectReason::SettingsChanged`](crate::DisconnectReason::SettingsChanged)),
+    /// a peer whose connection the new encryption policy refuses is closed
+    /// the same way, and the listener's pending-handshake semaphore follows
+    /// the new global limit. Returns once every torrent has been told to
+    /// close; a torrent that is gone or too slow is left as it is. A
+    /// torrent added while the change is in progress sees the new value.
+    ///
+    /// Setting the value already in effect does nothing: no command, no
+    /// disconnect. Fails with [`SessionError::InvalidSettings`] for a zero
+    /// limit.
+    pub async fn set_connection_settings(&self, c: ConnectionSettings) -> Result<(), SessionError> {
+        c.validate().map_err(SessionError::InvalidSettings)?;
+        let shared = &self.inner.shared;
+        let current = shared.connection_settings();
+        if current == c {
+            return Ok(());
+        }
+        *shared
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = c;
+        self.inner
+            .listener_state
+            .set_pending_limit(c.max_peers_global);
+        // The global limit is the session's to spend: each torrent is told
+        // how many peers it may keep, and the actors close the rest.
+        let keep = self.keep_counts(c.max_peers_global).await;
+        for (handle, keep) in keep {
+            let _ = handle.connection_settings_changed(current, c, keep).await;
+        }
+        Ok(())
+    }
+
+    /// The connection settings: [`Settings::max_peers_global`],
+    /// [`Settings::max_peers_per_torrent`], [`Settings::encryption`] and
+    /// [`Settings::pex_enabled`], or the last
+    /// [`set_connection_settings`](Self::set_connection_settings).
+    pub fn connection_settings(&self) -> ConnectionSettings {
+        self.inner.shared.connection_settings()
+    }
+
+    /// The number of peers each torrent may keep under the global limit, in
+    /// queue order: the smaller of its own peer count and the room left.
+    /// The count comes from the actor, not the cached snapshot: a snapshot
+    /// can be up to one status interval stale, and a stale count must not
+    /// close a peer that the limit never exceeded.
+    async fn keep_counts(&self, global: usize) -> Vec<(TorrentHandle, usize)> {
+        let mut remaining = global;
+        let mut out = Vec::new();
+        for h in self.torrents() {
+            let n = h.peer_count().await;
+            let keep = n.min(remaining);
+            out.push((h, keep));
+            remaining = remaining.saturating_sub(keep);
+        }
+        out
     }
 
     /// The session-wide rate limit: [`Settings::rate_limit`], or the last
