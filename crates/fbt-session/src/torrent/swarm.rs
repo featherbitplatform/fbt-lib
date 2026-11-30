@@ -886,7 +886,8 @@ impl Actor {
         // a lowered limit, a pause, ...): the peer task only sees the close
         // once the handshake ends. It never was connected: no
         // `PeerConnected`, no success for the retries, and its end is
-        // reported as a failed attempt with the reason it was closed for.
+        // reported like an attempt that never connected with the reason it
+        // was closed for.
         if self.peers.get(&key).is_some_and(|p| p.tx.is_none()) {
             debug!(%addr, "handshake ended after the connection was closed; dropping");
             return ConnectOutcome::Dropped;
