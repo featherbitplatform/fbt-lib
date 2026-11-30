@@ -450,12 +450,15 @@ fn bind_relay(
 ) -> Result<SharedUdpSocket, SessionError> {
     let v4 = assoc.relay().is_ipv4();
     let ip = match bind {
-        Some(bind) => *bind.iter().find(|ip| ip.is_ipv4() == v4).ok_or_else(|| {
-            SessionError::Proxy(fbt_net::proxy::ProxyError::Io(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "no bind address of the SOCKS5 relay's family",
-            )))
-        })?,
+        Some(bind) => *bind
+            .iter()
+            .find(|ip| ip.is_ipv4() == v4 && fbt_net::tcp::bind_addr_problem(**ip).is_none())
+            .ok_or_else(|| {
+                SessionError::Proxy(fbt_net::proxy::ProxyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "no bind address of the SOCKS5 relay's family",
+                )))
+            })?,
         None => local_addrs.iter().find(|a| a.is_ipv4() == v4).map_or(
             if v4 {
                 std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
@@ -544,6 +547,57 @@ mod tests {
         NetStack::build(&settings, &net, &settings.listen_addrs, None, 1, None)
             .await
             .expect("the stack")
+    }
+
+    /// A bound stack runs no LSD, UPnP or NAT-PMP even with all three switched
+    /// on in the raw settings: `effective()` turns them off before the stack
+    /// starts anything. Every one of them is pointed at loopback (a unicast
+    /// LSD group, the gateway, the SSDP address), so even a stack that did
+    /// start them would send nothing beyond this host; none of those
+    /// destinations gets a datagram.
+    #[tokio::test]
+    async fn a_bound_stack_runs_no_local_network_feature() {
+        let cap = audit::capture();
+        let lo = std::net::IpAddr::from(Ipv4Addr::LOCALHOST);
+        let quiet = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let mut settings = Settings {
+            listen_addrs: vec![SocketAddr::new(lo, 0)],
+            bind: Some(vec![lo]),
+            dht_enabled: false,
+            dht_bootstrap_nodes: Vec::new(),
+            enable_lsd: true,
+            enable_upnp: true,
+            enable_natpmp: true,
+            lsd_bind: Some(SocketAddr::new(lo, 0)),
+            lsd_groups: vec![quiet],
+            nat_gateway: Some(Ipv4Addr::LOCALHOST),
+            upnp_ssdp_addr: quiet,
+            ..Settings::default()
+        };
+        settings.natpmp_port = 9;
+        let net = settings.network();
+        let stack = NetStack::build(&settings, &net, &settings.listen_addrs, None, 1, None)
+            .await
+            .expect("the stack");
+        // Give anything started a moment to send its first datagram.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let sent: Vec<Outbound> = cap
+            .take()
+            .into_iter()
+            .filter(|o| matches!(o, Outbound::UdpSend(a) | Outbound::TcpConnect(a) if a.port() == 9 || a.port() == 5351))
+            .collect();
+        assert!(sent.is_empty(), "local-network traffic: {sent:?}");
+        assert!(!stack.lsd.is_running(), "LSD runs on a bound stack");
+        assert!(
+            stack.portmap.is_none(),
+            "port mapping runs on a bound stack"
+        );
+        assert!(
+            !stack.net.enable_lsd && !stack.net.enable_upnp && !stack.net.enable_natpmp,
+            "{:?}",
+            stack.net
+        );
+        stack.abort();
     }
 
     /// The addresses `flood` pings, so a test can look for datagrams to them.

@@ -258,10 +258,14 @@ pub struct Settings {
     /// [`Session::set_network_settings`](crate::Session::set_network_settings),
     /// which refuses a new list unless every address of it binds.
     pub listen_addrs: Vec<SocketAddr>,
-    /// Local addresses every outgoing connection leaves from (default
-    /// `None`: the OS picks, as before). Meant to keep a session's traffic on
-    /// one interface, a VPN's say: with it set, nothing the session sends
-    /// leaves from any other address.
+    /// Local addresses the session's outgoing connections and datagrams
+    /// leave from (default `None`: the OS picks, as before). Meant to keep a
+    /// session's traffic on the addresses of one interface, a VPN's say.
+    ///
+    /// This binds source addresses, not an interface: which interface a
+    /// packet with that source leaves by is the system's routing decision (on
+    /// a host with the weak host model, routes alone decide it). Route the
+    /// addresses to the interface they belong to.
     ///
     /// With `Some(addrs)`:
     ///
@@ -272,8 +276,11 @@ pub struct Settings {
     ///   all, and an address that cannot be bound (an interface that is gone)
     ///   fails the connection: there is never a retry from an unbound socket.
     /// - Every `listen_addrs` entry must use an address of `addrs`; a
-    ///   wildcard (`0.0.0.0`, `[::]`) is refused, and so is an unspecified
-    ///   address in `addrs` itself. uTP, the DHT and UDP trackers send from
+    ///   wildcard (`0.0.0.0`, `[::]`) is refused, and so are, in `addrs` and
+    ///   in `listen_addrs`, an unspecified address, an IPv4-mapped IPv6
+    ///   address (`::ffff:a.b.c.d`, the IPv4 address under another name, and
+    ///   the IPv4 wildcard for `::ffff:0.0.0.0`) and a link-local IPv6 address
+    ///   (`fe80::/10`, which needs a scope id an `IpAddr` cannot carry). uTP, the DHT and UDP trackers send from
     ///   the listen sockets, so they leave from those addresses too; a UDP
     ///   tracker of a family without a listen socket is sent from a socket
     ///   bound to that family's address in `addrs` (none without one), and a
@@ -283,6 +290,9 @@ pub struct Settings {
     /// - LSD, UPnP and NAT-PMP are off ([`NetworkSettings::effective`]):
     ///   they talk to the local network from the default interface.
     /// - `Some(vec![])` dials nothing and listens on nothing.
+    /// - A destination given as an IPv4-mapped IPv6 address (`[::ffff:a.b.c.d]`)
+    ///   counts as IPv6: it is dialled from the IPv6 address of `addrs`, and
+    ///   not at all without one.
     ///
     /// Not covered: host names are looked up with the system resolver, which
     /// is not bound to these addresses (resolve through a proxy with
@@ -293,7 +303,11 @@ pub struct Settings {
     /// [`Session::set_network_settings`](crate::Session::set_network_settings),
     /// which closes every existing connection with
     /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
-    /// when the value changes.
+    /// when the value changes. A change to a value with `bind: Some` that
+    /// fails while building the new network stack is stored anyway (the
+    /// exception to "a failed change changes nothing"): the session stays
+    /// without network and retries the bound value, and never goes back to
+    /// an unbound one on its own.
     pub bind: Option<Vec<IpAddr>>,
     /// Connected peers per torrent. Changed at runtime with
     /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
@@ -1108,15 +1122,24 @@ pub struct NetworkSettings {
     /// running session holds; see
     /// [`Session::set_network_settings`](crate::Session::set_network_settings).
     pub listen_addrs: Vec<SocketAddr>,
-    /// The local addresses every outgoing connection leaves from, as
-    /// [`Settings::bind`] (default `None`: the OS picks). With `Some`, every
-    /// `listen_addrs` entry must use one of them (a wildcard is refused) and
-    /// `listen_addrs` may be empty; `Some(vec![])` dials and listens on
-    /// nothing. Host names are still looked up with the system resolver,
-    /// which is not bound. A change closes every existing connection with
+    /// The local addresses outgoing connections and datagrams leave from, as
+    /// [`Settings::bind`] (default `None`: the OS picks); source addresses,
+    /// not an interface binding (routing stays the system's). With `Some`,
+    /// every `listen_addrs` entry must use one of them (a wildcard is
+    /// refused; unspecified, IPv4-mapped and link-local IPv6 addresses are
+    /// refused in both lists) and `listen_addrs` may be empty;
+    /// `Some(vec![])` dials and listens on nothing. An IPv4-mapped IPv6
+    /// destination counts as IPv6 and is not dialled without an IPv6 address
+    /// here. Host names are still looked up with the system resolver, which
+    /// is not bound. A change closes every existing connection with
     /// [`DisconnectReason::NetworkChanged`](crate::DisconnectReason::NetworkChanged)
     /// (their sockets are bound to the old addresses), and redials use the
     /// new value. A serialised value without it deserialises to `None`.
+    ///
+    /// A change to a value with `bind: Some` that passes validation but
+    /// fails while the new stack is built is the one failed change that is
+    /// stored: see
+    /// [`Session::set_network_settings`](crate::Session::set_network_settings).
     pub bind: Option<Vec<IpAddr>>,
 }
 
@@ -1220,8 +1243,10 @@ impl NetworkSettings {
 /// ([`Settings::validate`]) and on a runtime change (which validates the
 /// [`Settings`] the change would leave, [`NetworkSettings::listen_addrs`] and
 /// [`NetworkSettings::bind`] written back): no address twice; without `bind`
-/// not empty; with `bind` no unspecified address in it, and every listen
-/// address one of its addresses (a wildcard refused), empty allowed.
+/// not empty; with `bind` no unspecified, IPv4-mapped or link-local IPv6
+/// address in it (see `fbt_net::tcp::bind_addr_problem`), and every listen
+/// address one of its addresses (a wildcard or IPv4-mapped one refused),
+/// empty allowed.
 fn check_listen_addrs(addrs: &[SocketAddr], bind: Option<&[IpAddr]>) -> Result<(), String> {
     match bind {
         None if addrs.is_empty() => {
@@ -1229,13 +1254,20 @@ fn check_listen_addrs(addrs: &[SocketAddr], bind: Option<&[IpAddr]>) -> Result<(
         }
         None => {}
         Some(bind) => {
-            if let Some(ip) = bind.iter().find(|ip| ip.is_unspecified()) {
-                return Err(format!("bind must not hold the unspecified address {ip}"));
+            for ip in bind {
+                if let Some(why) = fbt_net::tcp::bind_addr_problem(*ip) {
+                    return Err(format!("bind must not hold {why} ({ip})"));
+                }
             }
             for a in addrs {
                 if a.ip().is_unspecified() {
                     return Err(format!(
                         "listen_addrs has the wildcard address {a}, refused while bind is set"
+                    ));
+                }
+                if let Some(why) = fbt_net::tcp::bind_addr_problem(a.ip()) {
+                    return Err(format!(
+                        "listen_addrs has {a}, {why}, refused while bind is set"
                     ));
                 }
                 if !bind.contains(&a.ip()) {
@@ -1352,6 +1384,18 @@ mod tests {
         assert!(check_listen_addrs(&[at(any)], Some(&[lo])).is_err());
         assert!(check_listen_addrs(&[at(any)], Some(&[lo, any])).is_err());
         assert!(check_listen_addrs(&[at(lo), at(lo)], Some(&[lo])).is_err());
+        // IPv4-mapped (the IPv4 wildcard among them) and link-local IPv6
+        // addresses are refused in `bind` and, while bound, as listen
+        // addresses.
+        for bad in ["::ffff:0.0.0.0", "::ffff:127.0.0.1", "fe80::1", "::"] {
+            let ip: IpAddr = bad.parse().unwrap();
+            let e = check_listen_addrs(&[], Some(&[lo, ip])).unwrap_err();
+            assert!(e.starts_with("bind must not hold"), "{bad}: {e}");
+            assert!(check_listen_addrs(&[at(ip)], Some(&[lo])).is_err(), "{bad}");
+        }
+        // Without `bind`, listen addresses are not judged this way.
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(check_listen_addrs(&[at(mapped)], None).is_ok());
     }
 
     /// A proxy-only value turns every bypass off, on the effective settings

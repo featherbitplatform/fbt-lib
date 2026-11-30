@@ -469,6 +469,12 @@ impl LsdHub {
         LsdHub::default()
     }
 
+    /// (tests) Whether LSD runs on this hub.
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.lsd.is_some()
+    }
+
     /// Starts LSD when `enable` says so (the effective value of
     /// [`NetworkSettings::enable_lsd`]); the found peers arrive on the
     /// returned receiver. Must run inside a tokio runtime. A failure is

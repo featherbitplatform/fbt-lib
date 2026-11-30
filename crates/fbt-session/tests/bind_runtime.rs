@@ -124,6 +124,18 @@ fn socket_ops(cap: &[Outbound]) -> Vec<Outbound> {
         .collect()
 }
 
+/// `ops` without those addressed to one of `own` (a session's own listen
+/// addresses, which only another session of the test could have sent to).
+fn not_to(ops: &[Outbound], own: &[SocketAddr]) -> Vec<Outbound> {
+    ops.iter()
+        .filter(|o| match o {
+            Outbound::TcpConnect(a) | Outbound::UdpSend(a) => !own.contains(a),
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
 struct Leecher {
     session: Session,
     handle: TorrentHandle,
@@ -429,6 +441,11 @@ async fn binding_set_at_runtime_closes_the_old_connections() {
     .await;
     assert!(connected.is_some(), "the unbound session never connected");
 
+    // The seeder lives in this process too, and the capture is process-wide:
+    // the only records the leecher cannot have made are those addressed to
+    // its own listen addresses (the seeder answering it), so those are left
+    // out and everything else must be empty.
+    let own = l.session.local_addrs();
     let mut net = l.session.network_settings();
     net.bind = Some(vec![gone()]);
     net.listen_addrs = Vec::new();
@@ -456,10 +473,99 @@ async fn binding_set_at_runtime_closes_the_old_connections() {
     )
     .await;
     assert!(again.is_none(), "the peer reconnected: {again:?}");
-    let ops = socket_ops(&cap.take());
+    let ops = not_to(&socket_ops(&cap.take()), &own);
     assert!(
         ops.is_empty(),
         "socket operations after the change: {ops:?}"
+    );
+    l.session.shutdown().await;
+    seed.shutdown().await;
+}
+
+/// A bound value fails closed. A session connected unbound is moved to a
+/// SOCKS5 proxy bound to `[::1]` whose relay is IPv4: the change passes
+/// validation (no listen address) and its proxy dial and association work
+/// from `[::1]`, but the relay's UDP socket has no IPv4 bind address, so the
+/// build fails after the closed stack is in place. The change returns the
+/// error, yet the bound value is stored, and the health task's retries
+/// apply that value: from the change on, the only thing that leaves is the
+/// proxy dial from `[::1]`, never the old unbound peer connection.
+///
+/// What is waited on: a health retry, seen as a new connect to the proxy
+/// after the failed change (the retry base is 50 ms in the test settings),
+/// then one more second of redials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_change_that_fails_to_build_stays_bound() {
+    let cap = audit::capture();
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: this host has no IPv6 loopback");
+        return;
+    }
+    let (m, payload) = make_torrent(&[("a", LEN)], 16_384);
+    let (seed, _) = seeder(settings(), &m, &payload).await;
+    let peer = seed.local_addr();
+    let mut st = dial_tcp(settings());
+    st.enable_incoming_utp = false;
+    st.rate_limit = RateLimit::new(1, 1);
+    st.rate_limit_local_peers = true;
+    let mut l = leecher(st, &m).await;
+    l.handle.add_peer(peer).await.unwrap();
+    let connected = next_matching(
+        &mut l.events,
+        |e| matches!(e, Event::PeerConnected { addr, .. } if *addr == peer),
+        T,
+    )
+    .await;
+    assert!(connected.is_some(), "the unbound session never connected");
+
+    let fake = FakeSocks5::start_on("[::1]:0".parse().unwrap(), Script::RecordOnlyRelayV4).await;
+    let own = l.session.local_addrs();
+    let mut net = l.session.network_settings();
+    net.bind = Some(vec!["::1".parse().unwrap()]);
+    net.listen_addrs = Vec::new();
+    net.proxy = socks5(fake.addr());
+    // The unbound connection made so far is not the change's.
+    let _ = cap.take();
+    l.session
+        .set_network_settings(net.clone())
+        .await
+        .expect_err("the build with an IPv4 relay and no IPv4 bind address succeeded");
+    assert_eq!(
+        l.session.network_settings(),
+        net,
+        "the failed bound value was not stored"
+    );
+
+    // From the change on (its own proxy dial and association included):
+    // wait for a health retry, then watch on.
+    // The change's own operations (its proxy dial) are in `during`; a retry
+    // is a proxy dial recorded after the change returned.
+    let during = socket_ops(&cap.take());
+    let mut ops: Vec<Outbound> = Vec::new();
+    let retried = wait_until(
+        || {
+            ops.extend(socket_ops(&cap.take()));
+            ops.contains(&Outbound::TcpConnect(fake.addr()))
+        },
+        SOON,
+    )
+    .await;
+    tokio::time::sleep(QUIET).await;
+    ops.extend(socket_ops(&cap.take()));
+    ops.extend(during);
+    let stray: Vec<Outbound> = not_to(&ops, &own)
+        .into_iter()
+        .filter(|o| *o != Outbound::TcpConnect(fake.addr()))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "operations other than the bound proxy dial after the failed change: {stray:?}"
+    );
+    assert!(retried, "the health task never retried the bound value");
+    assert_eq!(
+        l.session.network_settings(),
+        net,
+        "the stored value changed"
     );
     l.session.shutdown().await;
     seed.shutdown().await;

@@ -235,7 +235,7 @@ impl Sock {
             Some(addrs) => addrs
                 .iter()
                 .copied()
-                .find(|a| a.is_ipv6() == v6)
+                .find(|a| a.is_ipv6() == v6 && fbt_net::tcp::bind_addr_problem(*a).is_none())
                 .ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,

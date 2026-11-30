@@ -1045,6 +1045,14 @@ impl SessionInner {
                 // health task probes the stored settings and rebuilds their
                 // stack, instead of the session sitting dead with the proxy
                 // still reported healthy and no retry ever (I1).
+                // A value with `bind` fails closed: it is stored even though
+                // its stack could not be built, so the retry above applies
+                // it, the bound value, and never the previous (perhaps
+                // unbound) one, which would send from addresses the caller
+                // has just ruled out.
+                if net.bind.is_some() {
+                    *self.network.write().unwrap_or_else(PoisonError::into_inner) = net.clone();
+                }
                 self.shared.proxy_health.set(build_failed_state(&e));
                 return Err(e);
             }
@@ -1314,6 +1322,17 @@ impl Session {
     /// task probes the previous value again with its backoff and rebuilds the
     /// stack from it (with the previous proxy's relay where there is one):
     /// the session comes back on its own, without another change.
+    ///
+    /// The exception is a value with [`bind`](NetworkSettings::bind) set: it
+    /// fails closed. When such a change fails after the closed stack is
+    /// installed (a SOCKS5 relay of a family `bind` has no address for, say),
+    /// the change still returns the error, but the value asked for is stored
+    /// ([`network_settings`](Self::network_settings) returns it) and the
+    /// session stays on the closed stack; the health task retries the bound
+    /// value, never the previous one, so a session asked to bind never goes
+    /// back to unbound traffic by itself. A failure before the closed stack
+    /// is installed (validation, a new listen address that cannot be bound)
+    /// still changes nothing.
     pub async fn set_network_settings(&self, net: NetworkSettings) -> Result<(), SessionError> {
         if self.inner.shared.is_shutdown() {
             return Err(SessionError::Shutdown);
