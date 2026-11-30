@@ -1394,17 +1394,19 @@ impl Session {
     /// still changes nothing.
     ///
     /// What a call that sets or changes `bind` guarantees once it returns:
-    /// the session opens no connection and sends no payload from any other
-    /// address. Before returning it closes every connection and awaits the
-    /// end of their tasks (2 s at most in all; those still open then, such
-    /// as one blocked writing to a remote that never reads, are dropped), and
-    /// stops the old stack's tracker and web seed requests and any proxy
-    /// probe in flight. Closing packets of sockets that were already being
-    /// closed may still follow (the operating system sends them, idle pooled
-    /// HTTP connections among them). A change from unbound to bound shuts the
-    /// old stack down first, which removes its UPnP and NAT-PMP port mappings
-    /// and sends its LSD goodbye from the default interface, bounded at 2 s;
-    /// a session that was already bound never runs these.
+    /// the session opens no connection and hands no more data to a socket
+    /// bound elsewhere. Before returning it closes every connection and
+    /// awaits the end of their tasks (2 s at most in all; those still open
+    /// then, such as one blocked writing to a remote that never reads, are
+    /// dropped), and stops the old stack's tracker and web seed requests and
+    /// any proxy probe in flight. Data already handed to the operating
+    /// system before the call (a socket's send buffer) may still be
+    /// transmitted from the old address while that socket closes, and its
+    /// closing packets follow (idle pooled HTTP connections among them). A
+    /// change from unbound to bound shuts the old stack down first, which
+    /// removes its UPnP and NAT-PMP port mappings and sends its LSD goodbye
+    /// from the default interface, bounded at 2 s; a session that was
+    /// already bound never runs these.
     pub async fn set_network_settings(&self, net: NetworkSettings) -> Result<(), SessionError> {
         if self.inner.shared.is_shutdown() {
             return Err(SessionError::Shutdown);

@@ -236,7 +236,8 @@ impl SeedLimits {
 /// [`MAX_EVENT_QUEUE`] / [`MAX_INCOMING_REQUESTS`], a metadata cap outside
 /// 16 KiB..=[`MAX_METADATA_SIZE`], a DHT bootstrap entry that is not
 /// `host:port`, an empty (without `bind`) or duplicated `listen_addrs`, a
-/// `listen_addrs` entry outside `bind`, every transport switched off, `disk_threads` or `max_active_checks` outside 1..=64, a zero
+/// `listen_addrs` entry outside `bind`, every transport switched off,
+/// `disk_threads` or `max_active_checks` outside 1..=64, a zero
 /// `max_peers_per_ip`, a zero `read_ahead.time` or `read_ahead.bitrate`, a
 /// zero `queue.interval`, a negative or non-finite `seed_ratio_limit`) with
 /// [`SessionError::InvalidSettings`](crate::SessionError::InvalidSettings).
@@ -284,9 +285,8 @@ pub struct Settings {
     ///   send from the listen sockets, so they leave from those addresses
     ///   too; a UDP tracker of a family without a listen socket is sent from
     ///   a socket bound to that family's address in `addrs` (none without
-    ///   one), and a
-    ///   SOCKS5 relay's UDP socket is bound to its family's address (the
-    ///   network change fails without one). `listen_addrs` may be empty: the
+    ///   one), and a SOCKS5 relay's UDP socket is bound to its family's
+    ///   address (the network change fails without one). `listen_addrs` may be empty: the
     ///   session then dials out but does not listen.
     /// - LSD, UPnP and NAT-PMP are off ([`NetworkSettings::effective`]):
     ///   they talk to the local network from the default interface.
@@ -310,17 +310,18 @@ pub struct Settings {
     /// without network and retries the bound value, and never goes back to
     /// an unbound one on its own.
     ///
-    /// The guarantee, exactly: once a call that sets `bind` has returned,
-    /// the session opens no connection and sends no payload from any other
-    /// address. Closing packets of sockets that were already being closed
-    /// may still follow (the operating system sends them, idle pooled HTTP
-    /// connections among them). Before it returns, a change from unbound to
-    /// bound shuts the old stack down, which removes its UPnP and NAT-PMP
-    /// port mappings and sends its LSD goodbye from the default interface,
-    /// bounded at 2 s; a session that was already bound never runs these.
-    /// The connections of the old addresses are closed and awaited before
-    /// the call returns (2 s at most, after which those still open are
-    /// dropped).
+    /// The guarantee, exactly: once a call that sets or changes `bind` has
+    /// returned, the session opens no connection and hands no more data to
+    /// a socket bound elsewhere. Data already handed to the operating system
+    /// before the call (a socket's send buffer) may still be transmitted
+    /// while that socket closes, from its old address, and its closing
+    /// packets follow (idle pooled HTTP connections among them). Before it
+    /// returns, any change of `bind` closes the connections of the old
+    /// addresses and awaits their tasks (2 s at most, after which those
+    /// still open are dropped); a change from unbound to bound also shuts
+    /// the old stack down, which removes its UPnP and NAT-PMP port mappings
+    /// and sends its LSD goodbye from the default interface, bounded at 2 s;
+    /// a session that was already bound never runs these.
     pub bind: Option<Vec<IpAddr>>,
     /// Connected peers per torrent. Changed at runtime with
     /// [`Session::set_connection_settings`](crate::Session::set_connection_settings).
@@ -1154,14 +1155,17 @@ pub struct NetworkSettings {
     /// stored: see
     /// [`Session::set_network_settings`](crate::Session::set_network_settings).
     ///
-    /// Once a call that sets `bind` has returned, the session opens no
-    /// connection and sends no payload from any other address; closing
-    /// packets of sockets that were already being closed may still follow
-    /// (the operating system sends them). Before it returns, a change from
-    /// unbound to bound closes and awaits the old connections (2 s at most)
-    /// and shuts the old stack down, which removes its UPnP and NAT-PMP port
-    /// mappings and sends its LSD goodbye from the default interface, bounded
-    /// at 2 s; a session that was already bound never runs these.
+    /// Once a call that sets or changes `bind` has returned, the session
+    /// opens no connection and hands no more data to a socket bound
+    /// elsewhere; data already handed to the operating system before the
+    /// call (a socket's send buffer) may still be transmitted while that
+    /// socket closes, and its closing packets follow. Before it returns, any
+    /// change of `bind` closes the connections of the old addresses and
+    /// awaits their tasks (2 s at most, after which those still open are
+    /// dropped); a change from unbound to bound also shuts the old stack
+    /// down, which removes its UPnP and NAT-PMP port mappings and sends its
+    /// LSD goodbye from the default interface, bounded at 2 s; a session
+    /// that was already bound never runs these.
     pub bind: Option<Vec<IpAddr>>,
 }
 
