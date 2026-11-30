@@ -604,52 +604,57 @@ fn create_parent(path: &Path) -> io::Result<()> {
 /// reserved up front (Linux and Android), the file is extended (Windows,
 /// where the filesystem is not asked to mark it sparse), or the range is
 /// filled with zeros (everywhere else). Never over `[0, old_len)`.
+/// Returns whether the fill completed: `false` when the cancel flag was
+/// set, so the file may be short.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<()> {
+fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
     let _ = old_len;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(());
+        return Ok(false);
     }
     rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, len)
-        .map_err(io::Error::from)
+        .map_err(io::Error::from)?;
+    Ok(true)
 }
 
 /// Windows: the file is extended and not marked sparse, which allocates
 /// the clusters.
 #[cfg(windows)]
-fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<()> {
+fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(());
+        return Ok(false);
     }
     if old_len < len {
         file.set_len(len)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Every other platform: zeros in 1 MiB blocks over the range that did
 /// not exist yet.
 #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<()> {
+fn reserve(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
     zero_fill(file, old_len, len, cancel)
 }
 
 /// Writes zeros over `[old_len, len)`, one 1 MiB block at a time, giving
 /// up at the cancel flag: nothing more is written once it is set.
+/// Returns whether the fill completed: `false` when the cancel flag was
+/// set, so the file may be short.
 #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-fn zero_fill(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<()> {
+fn zero_fill(file: &File, old_len: u64, len: u64, cancel: &AtomicBool) -> io::Result<bool> {
     const BLOCK: usize = 1024 * 1024;
     let mut at = old_len;
     let buf = vec![0u8; BLOCK];
     while at < len {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(());
+            return Ok(false);
         }
         let n = (len - at).min(BLOCK as u64) as usize;
         write_all_at(file, &buf[..n], at)?;
         at += n as u64;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The ancestors of `path` strictly below `root`, deepest first.
@@ -949,10 +954,11 @@ impl Storage for FsStorage {
     /// session calls it on the check thread, right after
     /// [`set_file_priorities`](Self::set_file_priorities), so the storage
     /// knows which files are skipped. Files that are already full length
-    /// are left alone (a `Full` allocation on a resumed torrent reserves
-    /// only the part that did not exist yet). The check's cancel flag is
-    /// checked between files and between 1 MiB blocks, and the fill gives
-    /// up at it the way a cancelled check ends: no error state.
+    /// are left alone. A torrent added from trusted resume data runs no
+    /// check, so no allocation happens on resume: the files keep the
+    /// length they were saved with. The check's cancel flag is checked
+    /// between files and between 1 MiB blocks, and the fill gives up at
+    /// it the way a cancelled check ends: no error state.
     fn allocate(&self, wanted: &[bool], cancel: &AtomicBool) -> io::Result<()> {
         let routing = self.read_routing();
         let want = |i: usize| wanted.get(i).copied().unwrap_or(true);
@@ -975,10 +981,11 @@ impl Storage for FsStorage {
                 .open(&path)
                 .map_err(|err| at(&path, err))?;
             let old_len = file.metadata().map_err(|err| at(&path, err))?.len();
-            reserve(&file, old_len, e.len, cancel).map_err(|err| at(&path, err))?;
-            // The file is sized now: `open_writable` must not repeat it.
-            let mut st = self.lock();
-            st.sized.insert(i);
+            if reserve(&file, old_len, e.len, cancel).map_err(|err| at(&path, err))? {
+                // The file is sized now: `open_writable` must not repeat it.
+                let mut st = self.lock();
+                st.sized.insert(i);
+            }
         }
         Ok(())
     }
@@ -1265,8 +1272,9 @@ mod tests {
             .unwrap();
         let cancel = AtomicBool::new(true);
         let start = Instant::now();
-        zero_fill(&file, 0, 100 * 1024 * 1024, &cancel).unwrap();
+        let completed = zero_fill(&file, 0, 100 * 1024 * 1024, &cancel).unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!completed, "a cancelled fill reports incomplete");
         let len = file.metadata().unwrap().len();
         assert!(
             len < 2 * 1024 * 1024,

@@ -416,8 +416,8 @@ pub(crate) struct Actor {
     pub(super) completion_checked: bool,
     /// The file allocation mode this torrent was added with.
     pub(super) allocation: AllocationMode,
-    /// Whether the first check job of this session already allocated:
-    /// allocation happens only on the first check.
+    /// Whether the first check job of this session finished its
+    /// allocation: allocation happens only on the first check.
     pub(super) allocation_done: bool,
     /// The first write error since the last `stop` began: `stop` reports
     /// it, since its data was lost.

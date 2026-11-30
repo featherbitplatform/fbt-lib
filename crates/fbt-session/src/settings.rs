@@ -66,17 +66,21 @@ pub enum AllocationMode {
     /// sparse.
     #[default]
     Sparse,
-    /// Every wanted file is given its full length on disk when the torrent's
-    /// storage is created: blocks are reserved up front (Linux and Android
-    /// `fallocate`, Windows file extension, everywhere else a zero fill in
-    /// 1 MiB blocks over the range that did not exist yet), so a full disk
-    /// fails here with the OS message rather than mid-download. Skipped
-    /// files are not allocated, and a file that becomes wanted later is
-    /// not allocated (only the files wanted when the torrent is added).
+    /// Every wanted file is given its full length on disk on the
+    /// torrent's first check: blocks are reserved up front (Linux and
+    /// Android `fallocate`, Windows file extension, everywhere else a
+    /// zero fill in 1 MiB blocks over the range that did not exist yet),
+    /// so a full disk fails here with the OS message rather than
+    /// mid-download. Skipped files are not allocated, and a file that
+    /// becomes wanted later is not allocated (only the files wanted when
+    /// the torrent is added).
     ///
     /// A filesystem without `fallocate` support (some network and FUSE
     /// mounts) puts the torrent in its error state on Linux and Android.
     /// A cancelled first check gives up the fill instead of erroring.
+    /// A torrent resumed from trusted resume data runs no check, so no
+    /// allocation happens: an allocation interrupted by a shutdown is
+    /// not resumed in the next session.
     Full,
 }
 

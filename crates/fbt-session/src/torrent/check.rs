@@ -190,9 +190,10 @@ impl Actor {
         let meta = Arc::clone(&l.meta);
         let wanted = Arc::clone(&l.wanted);
         let allocation = self.allocation;
-        // Allocation happens only on the first check job of this session.
+        // Allocation happens only on the first check job of this session;
+        // the flag is set by the job's result, once allocation has
+        // finished.
         let first_check = !self.allocation_done;
-        self.allocation_done = true;
         let layout = l.layout;
         let done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -209,19 +210,27 @@ impl Actor {
                 return Job::Checked {
                     generation,
                     result: Err(e),
+                    allocated: false,
                 };
             }
             // A `Full` torrent reserves every wanted file before any piece
             // is read: a full disk fails here with the OS message, as a
-            // failed write does.
-            if first_check
-                && allocation == AllocationMode::Full
-                && let Err(e) = wanted.allocate(&*storage, &cancel)
-            {
-                return Job::Checked {
-                    generation,
-                    result: Err(e),
-                };
+            // failed write does. Allocation is reported done only when it
+            // returned Ok with the cancel flag not set: a cancelled or
+            // failed allocation is left for the next check.
+            let mut allocated = false;
+            if first_check && allocation == AllocationMode::Full {
+                match wanted.allocate(&*storage, &cancel) {
+                    Ok(()) if !cancel.load(Ordering::Relaxed) => allocated = true,
+                    Ok(()) => {}
+                    Err(e) => {
+                        return Job::Checked {
+                            generation,
+                            result: Err(e),
+                            allocated: false,
+                        };
+                    }
+                }
             }
             let result = check_pieces(&*storage, &layout, &meta, |i| {
                 done.store(i.saturating_add(1), Ordering::Relaxed);
@@ -231,7 +240,7 @@ impl Actor {
                     ControlFlow::Continue(())
                 }
             });
-            Job::Checked { generation, result }
+            Job::Checked { generation, result, allocated }
         });
     }
 

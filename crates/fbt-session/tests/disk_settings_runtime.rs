@@ -7,7 +7,7 @@ mod support;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fbt_metainfo::Metainfo;
@@ -103,6 +103,106 @@ impl Storage for FailingAllocStorage {
         let _ = wanted;
         if self.fail.load(Ordering::SeqCst) {
             return Err(io::Error::other("disk full"));
+        }
+        Ok(())
+    }
+}
+
+/// Memory storage whose first `allocate` fails and whose later ones
+/// succeed; counts the calls.
+#[derive(Debug)]
+struct CountingAllocStorage {
+    inner: MemStorage,
+    calls: AtomicUsize,
+    fail_first: AtomicBool,
+}
+
+impl CountingAllocStorage {
+    fn new(len: u64) -> Self {
+        CountingAllocStorage {
+            inner: MemStorage::new(len),
+            calls: AtomicUsize::new(0),
+            fail_first: AtomicBool::new(true),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Storage for CountingAllocStorage {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read(offset, buf)
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write(offset, data)
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn delete_files(&self) -> io::Result<()> {
+        self.inner.delete_files()
+    }
+    fn allocate(&self, wanted: &[bool], _cancel: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+        let _ = wanted;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_first.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("disk full"));
+        }
+        Ok(())
+    }
+}
+
+/// Memory storage whose first `allocate` blocks until the cancel flag is
+/// set, then returns Ok; counts the calls.
+#[derive(Debug)]
+struct CancelAllocStorage {
+    inner: MemStorage,
+    calls: AtomicUsize,
+    blocked: AtomicBool,
+}
+
+impl CancelAllocStorage {
+    fn new(len: u64) -> Self {
+        CancelAllocStorage {
+            inner: MemStorage::new(len),
+            calls: AtomicUsize::new(0),
+            blocked: AtomicBool::new(false),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Storage for CancelAllocStorage {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read(offset, buf)
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write(offset, data)
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn delete_files(&self) -> io::Result<()> {
+        self.inner.delete_files()
+    }
+    fn allocate(&self, wanted: &[bool], cancel: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+        let _ = wanted;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        // The first call blocks until the cancel flag is set: a recheck
+        // cancels it.
+        if !self.blocked.swap(true, Ordering::SeqCst) {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            while !cancel.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= end {
+                    return Err(io::Error::other("cancel flag never set"));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         Ok(())
     }
@@ -440,6 +540,75 @@ async fn full_allocation_that_fails_puts_the_torrent_in_error() {
     assert!(
         error.contains("disk full"),
         "the error names the OS message: {error}"
+    );
+    session.shutdown().await;
+}
+
+/// An allocation that failed is retried on resume: the first `allocate`
+/// fails, the torrent goes to its error state, `resume()` re-checks and
+/// the second `allocate` succeeds, so the torrent leaves the error state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allocation_that_failed_is_retried_on_resume() {
+    let piece_len = 16_384usize;
+    let (m, payload) = make_torrent(&[("a", 4 * piece_len)], piece_len as u32);
+    let storage = Arc::new(CountingAllocStorage::new(payload.len() as u64));
+    let mut s = test_settings();
+    s.allocation = AllocationMode::Full;
+    let session = Session::new(s).await.unwrap();
+    let mut p = AddTorrent::new(m, PathBuf::from("unused"));
+    p.storage = Some(storage.clone());
+    let h = session.add_torrent(p).await.unwrap();
+    assert!(
+        wait_state(&h, |s| *s == TorrentState::Error, T).await,
+        "never Error"
+    );
+    assert_eq!(
+        storage.calls(),
+        1,
+        "the first allocation was attempted"
+    );
+    h.resume().await.unwrap();
+    assert!(
+        wait_state(&h, |s| *s == TorrentState::Downloading, T).await,
+        "never Downloading after the resume"
+    );
+    assert!(
+        storage.calls() >= 2,
+        "allocate was retried on resume: {} calls",
+        storage.calls()
+    );
+    session.shutdown().await;
+}
+
+/// An allocation cancelled by a recheck runs again: the first `allocate`
+/// blocks until the cancel flag is set, `force_recheck` cancels it, and
+/// the next check allocates again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allocation_cancelled_by_a_recheck_runs_again() {
+    let piece_len = 16_384usize;
+    let (m, payload) = make_torrent(&[("a", 4 * piece_len)], piece_len as u32);
+    let storage = Arc::new(CancelAllocStorage::new(payload.len() as u64));
+    let mut s = test_settings();
+    s.allocation = AllocationMode::Full;
+    let session = Session::new(s).await.unwrap();
+    let mut p = AddTorrent::new(m, PathBuf::from("unused"));
+    p.storage = Some(storage.clone());
+    let h = session.add_torrent(p).await.unwrap();
+    // The first check allocates and blocks inside `allocate`.
+    let end = tokio::time::Instant::now() + T;
+    while storage.calls() < 1 {
+        assert!(tokio::time::Instant::now() < end, "never allocated");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.force_recheck().await.unwrap();
+    assert!(
+        wait_state(&h, |s| *s == TorrentState::Downloading, T).await,
+        "never Downloading after the recheck"
+    );
+    assert!(
+        storage.calls() >= 2,
+        "allocate was called again by the next check: {} calls",
+        storage.calls()
     );
     session.shutdown().await;
 }

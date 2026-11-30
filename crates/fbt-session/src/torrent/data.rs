@@ -38,10 +38,13 @@ pub(crate) enum Job {
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     /// `check_pieces` finished: the pieces found, and the v2 subtree root
-    /// of each passing piece (empty for v1 torrents).
+    /// of each passing piece (empty for v1 torrents). `allocated` is true
+    /// when the check ran a `Full` allocation that returned Ok with the
+    /// cancel flag not set.
     Checked {
         generation: u64,
         result: io::Result<(Bitfield, Vec<Option<[u8; 32]>>)>,
+        allocated: bool,
     },
     /// Resume data's stamps were compared: its pieces when trusted.
     ResumeChecked {
@@ -141,9 +144,16 @@ impl Actor {
     pub(super) fn on_job(&mut self, job: Job) {
         match job {
             Job::CheckSlot { seq, permit } => self.on_check_slot(seq, permit),
-            Job::Checked { generation, result } => {
+            Job::Checked { generation, result, allocated } => {
                 if generation != self.generation {
                     return;
+                }
+                // The allocation is reported done only when it returned Ok
+                // with the cancel flag not set; a cancelled or failed
+                // allocation leaves the flag unset, so the next check
+                // allocates again.
+                if allocated {
+                    self.allocation_done = true;
                 }
                 // What the check found may differ from any saved data.
                 self.need_save_resume = true;
