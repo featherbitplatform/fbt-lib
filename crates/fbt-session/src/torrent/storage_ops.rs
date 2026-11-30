@@ -58,6 +58,7 @@ impl Cmd {
                 | Cmd::Remove(..)
                 | Cmd::Recheck(_)
                 | Cmd::SetPriorities(..)
+                | Cmd::DiskSettingsChanged { .. }
                 | Cmd::Shutdown(_)
                 | Cmd::ShutdownSave(_)
                 | Cmd::SaveResume(_)

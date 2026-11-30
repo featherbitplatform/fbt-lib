@@ -5,8 +5,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use fbt_session::{
-    ChokingAlgorithm, EncryptionPolicy, MixedMode, MoveMode, PeerClassLimits, Priority, ProxyKind,
-    RateLimit, ReadAhead, RemoveMode, SeedChokingAlgorithm, Settings,
+    AllocationMode, ChokingAlgorithm, EncryptionPolicy, MixedMode, MoveMode, PeerClassLimits,
+    Priority, ProxyKind, RateLimit, ReadAhead, RemoveMode, SeedChokingAlgorithm, Settings,
 };
 
 fn changed() -> Settings {
@@ -74,6 +74,8 @@ fn changed() -> Settings {
     s.disk_threads = 3;
     s.max_active_checks = 2;
     s.cache_size = 1 << 20;
+    s.allocation = AllocationMode::Full;
+    s.recheck_on_completion = true;
     s.cache_expiry = Duration::from_secs(31);
     let mut rl = RateLimit::default();
     rl.download = 100;

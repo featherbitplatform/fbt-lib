@@ -56,7 +56,9 @@ pub struct CacheStats {
     pub clean: u64,
     /// Buffers of pieces being downloaded.
     pub partial: u64,
-    /// [`Settings::cache_size`](crate::Settings::cache_size).
+    /// The current bound: [`Settings::cache_size`](crate::Settings::cache_size)
+    /// as set at startup or by the last
+    /// [`Session::set_disk_settings`](crate::Session::set_disk_settings).
     pub limit: u64,
 }
 
@@ -153,7 +155,7 @@ impl CleanLru {
 /// updates: never across I/O or another lock.
 #[derive(Debug)]
 pub(crate) struct CacheBudget {
-    limit: u64,
+    limit: AtomicU64,
     total: AtomicU64,
     partial: AtomicU64,
     dirty: AtomicU64,
@@ -170,7 +172,7 @@ pub(crate) struct CacheBudget {
 impl CacheBudget {
     pub(crate) fn new(limit: u64) -> Self {
         CacheBudget {
-            limit,
+            limit: AtomicU64::new(limit),
             total: AtomicU64::new(0),
             partial: AtomicU64::new(0),
             dirty: AtomicU64::new(0),
@@ -195,7 +197,13 @@ impl CacheBudget {
     }
 
     pub(crate) fn limit(&self) -> u64 {
-        self.limit
+        self.limit.load(Ordering::Acquire)
+    }
+
+    /// Sets the limit and evicts clean entries until the total fits.
+    pub(crate) fn set_limit(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Release);
+        self.trim();
     }
 
     /// Takes `n` bytes of `kind` if the total stays within the limit,
@@ -206,7 +214,7 @@ impl CacheBudget {
             let ok = self
                 .total
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
-                    t.checked_add(n).filter(|&new| new <= self.limit)
+                    t.checked_add(n).filter(|&new| new <= self.limit())
                 })
                 .is_ok();
             if ok {
@@ -216,7 +224,7 @@ impl CacheBudget {
             let fixed = self
                 .total()
                 .saturating_sub(self.evictable.load(Ordering::Acquire));
-            if self.limit.saturating_sub(fixed) < n || !self.evict_oldest() {
+            if self.limit().saturating_sub(fixed) < n || !self.evict_oldest() {
                 return false;
             }
         }
@@ -259,7 +267,7 @@ impl CacheBudget {
         let fixed = self
             .total()
             .saturating_sub(self.evictable.load(Ordering::Acquire));
-        self.limit.saturating_sub(fixed)
+        self.limit().saturating_sub(fixed)
     }
 
     pub(crate) fn stats(&self) -> CacheStats {
@@ -267,7 +275,7 @@ impl CacheBudget {
             dirty: self.dirty(),
             clean: self.clean.load(Ordering::Acquire),
             partial: self.partial.load(Ordering::Acquire),
-            limit: self.limit,
+            limit: self.limit(),
         }
     }
 
@@ -350,7 +358,7 @@ impl CacheBudget {
 
     /// Evicts clean entries while the total is above the limit.
     fn trim(&self) {
-        while self.total() > self.limit && self.evict_oldest() {}
+        while self.total() > self.limit() && self.evict_oldest() {}
     }
 }
 
@@ -1114,6 +1122,30 @@ mod tests {
         assert!(!c.is_cached(5));
         assert!(d.is_cached(5));
         c.release_clean(2 * P);
+    }
+
+    #[test]
+    fn shrinking_the_limit_evicts_clean_entries() {
+        let (budget, mut c) = cache(4 * P);
+        let t0 = Instant::now();
+        c.insert_clean(0, piece(0), t0);
+        c.insert_clean(1, piece(1), t0);
+        c.insert_clean(2, piece(2), t0);
+        assert_eq!(budget.stats().clean, 3 * P);
+        // A shrink under the total evicts the oldest entries for room.
+        budget.set_limit(P);
+        assert_eq!(budget.stats().clean, P);
+        assert_eq!(budget.stats().limit, P);
+        assert!(
+            c.is_cached(2),
+            "the newest entry survives: {:?}",
+            budget.stats()
+        );
+        assert!(!c.is_cached(0));
+        assert!(!c.is_cached(1));
+        // A grow leaves everything alone.
+        budget.set_limit(4 * P);
+        assert_eq!(budget.stats().clean, P);
     }
 
     #[test]

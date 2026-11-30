@@ -54,6 +54,36 @@ pub enum EncryptionPolicy {
     Disabled,
 }
 
+/// How a torrent's files are given their length on disk when the torrent is
+/// added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum AllocationMode {
+    /// Files are created when first written, extended with a hole where the
+    /// filesystem supports one (the default). On Windows the files are
+    /// allocated anyway, since the filesystem is not asked to mark them
+    /// sparse.
+    #[default]
+    Sparse,
+    /// Every wanted file is given its full length on disk on the
+    /// torrent's first check: blocks are reserved up front (Linux and
+    /// Android `fallocate`, Windows file extension, everywhere else a
+    /// zero fill in 1 MiB blocks over the range that did not exist yet),
+    /// so a full disk fails here with the OS message rather than
+    /// mid-download. Skipped files are not allocated, and a file that
+    /// becomes wanted later is not allocated (only the files wanted when
+    /// the torrent is added).
+    ///
+    /// A filesystem without `fallocate` support (some network and FUSE
+    /// mounts) puts the torrent in its error state on Linux and Android.
+    /// A cancelled first check gives up the fill instead of erroring.
+    /// A torrent resumed from trusted resume data runs no check, so no
+    /// allocation happens: an allocation interrupted by a shutdown is
+    /// not resumed in the next session.
+    Full,
+}
+
 /// The connection limits, the encryption policy and the PEX switch of a
 /// session: [`Settings::max_peers_global`],
 /// [`Settings::max_peers_per_torrent`], [`Settings::encryption`] and
@@ -111,6 +141,51 @@ impl Default for ConnectionSettings {
     /// The values [`Settings::default`] has for the four fields.
     fn default() -> Self {
         Settings::default().connection()
+    }
+}
+
+/// The disk settings of a session: the write-back cache size, the file
+/// allocation mode and the recheck on completion:
+/// [`Settings::cache_size`], [`Settings::allocation`] and
+/// [`Settings::recheck_on_completion`], changed at runtime with
+/// [`Session::set_disk_settings`](crate::Session::set_disk_settings).
+///
+/// A session built with [`Settings::disk`] runs with these values; a later
+/// change replaces them on the running session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct DiskSettings {
+    /// The session-wide bound on the write-back cache, in bytes (0:
+    /// write-through). Changed at runtime; a smaller size flushes the dirty
+    /// pieces before the setter returns.
+    pub cache_size: u64,
+    /// How a torrent's files are given their length on disk when the
+    /// torrent is added (see [`AllocationMode`]).
+    pub allocation: AllocationMode,
+    /// Check the data of a torrent before it becomes a seed: a torrent
+    /// paused at the last flush finishes without the check, and a storage
+    /// that keeps returning bad data makes the torrent download and check
+    /// again without end.
+    pub recheck_on_completion: bool,
+}
+
+impl DiskSettings {
+    /// A cache size, an allocation mode and the recheck switch.
+    pub fn new(cache_size: u64, allocation: AllocationMode, recheck_on_completion: bool) -> Self {
+        DiskSettings {
+            cache_size,
+            allocation,
+            recheck_on_completion,
+        }
+    }
+}
+
+impl Default for DiskSettings {
+    /// The values [`Settings::default`] has for the three fields.
+    fn default() -> Self {
+        Settings::default().disk()
     }
 }
 
@@ -472,7 +547,31 @@ pub struct Settings {
     /// pieces in progress per torrent, and none while a write is in
     /// flight), so its speed is bounded by the disk's write latency; keep
     /// it for testing or memory-starved hosts.
+    ///
+    /// Changed at runtime with
+    /// [`Session::set_disk_settings`](crate::Session::set_disk_settings): a
+    /// smaller size writes every dirty piece before the setter returns, a
+    /// larger or equal size leaves them alone. [`disk`](Self::disk) reads
+    /// the current value.
     pub cache_size: u64,
+    /// How a torrent's files are given their length on disk when the
+    /// torrent is added ([`AllocationMode`], the default [`Sparse`](AllocationMode::Sparse)).
+    /// Changed at runtime with
+    /// [`Session::set_disk_settings`](crate::Session::set_disk_settings);
+    /// the change applies to torrents added after it, and [`disk`](Self::disk)
+    /// reads all three disk fields.
+    pub allocation: AllocationMode,
+    /// Whether a finished download re-checks its data before it becomes a
+    /// seed ([`TorrentState::CheckingFiles`](crate::TorrentState::CheckingFiles)):
+    /// pieces that fail are downloaded again and the torrent finishes after
+    /// the check passes, `Event::TorrentFinished` still firing exactly once.
+    /// The check closes the torrent's peers, as a recheck does. A torrent
+    /// added already complete is not rechecked. A torrent that is paused
+    /// when its last piece is flushed finishes without the check. A
+    /// storage that keeps returning bad data makes the torrent download
+    /// and check again without end. Changed at runtime with
+    /// [`Session::set_disk_settings`](crate::Session::set_disk_settings).
+    pub recheck_on_completion: bool,
     /// How long a verified piece may stay unwritten (30 s). Non-zero.
     pub cache_expiry: Duration,
     /// The session-wide limit, in bytes per second each way (0:
@@ -729,6 +828,23 @@ impl Settings {
         self.pex_enabled = c.pex_enabled;
     }
 
+    /// The disk settings as a [`DiskSettings`]:
+    /// [`cache_size`](Self::cache_size), [`allocation`](Self::allocation)
+    /// and [`recheck_on_completion`](Self::recheck_on_completion). The
+    /// inverse of [`set_disk`](Self::set_disk); what
+    /// [`Session::disk_settings`](crate::Session::disk_settings) reports.
+    pub fn disk(&self) -> DiskSettings {
+        DiskSettings::new(self.cache_size, self.allocation, self.recheck_on_completion)
+    }
+
+    /// Assigns the fields [`disk`](Self::disk) reads; everything else is
+    /// left as it is.
+    pub fn set_disk(&mut self, d: DiskSettings) {
+        self.cache_size = d.cache_size;
+        self.allocation = d.allocation;
+        self.recheck_on_completion = d.recheck_on_completion;
+    }
+
     /// The runtime network settings this session starts with: the proxy, the
     /// proxy-related switches (`dht_enabled`, `enable_lsd`, `enable_upnp`,
     /// `enable_natpmp`, `enable_incoming_tcp`, `enable_incoming_utp`,
@@ -864,6 +980,8 @@ impl Default for Settings {
             disk_threads: 8,
             max_active_checks: 1,
             cache_size: 64 * 1024 * 1024,
+            allocation: AllocationMode::default(),
+            recheck_on_completion: false,
             cache_expiry: Duration::from_secs(30),
             rate_limit: RateLimit::default(),
             peer_class_limits: PeerClassLimits::default(),

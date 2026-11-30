@@ -12,6 +12,7 @@ use std::io;
 use std::path::Path;
 
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 
 use fbt_metainfo::{FileEntry, Metainfo, RelPath};
 
@@ -114,6 +115,19 @@ pub trait Storage: Send + Sync + std::fmt::Debug + 'static {
     /// not exist out of the filesystem (its part file).
     fn set_file_priorities(&self, wanted: &[bool]) -> io::Result<()> {
         let _ = wanted;
+        Ok(())
+    }
+    /// Gives every wanted file its full length on disk: reserved up front
+    /// (a `Full` allocation, see [`AllocationMode`](crate::AllocationMode)),
+    /// so a full disk fails here with the OS message rather than mid-
+    /// download. Blocking; the session calls it on the check thread, right
+    /// after [`set_file_priorities`](Self::set_file_priorities). `cancel`
+    /// is the check's cancel flag: the implementation checks it between
+    /// files and between 1 MiB blocks and returns early once it is set,
+    /// the way a cancelled check ends: no error state. The default does
+    /// nothing.
+    fn allocate(&self, wanted: &[bool], cancel: &AtomicBool) -> io::Result<()> {
+        let _ = (wanted, cancel);
         Ok(())
     }
     /// Moves the torrent's data below `save_path`, per `mode`. The session
