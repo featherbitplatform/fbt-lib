@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-02
+
 ### Added
 
 - `fbt-api`: `ApiConfig::cors_expose_headers` (`Vec<String>`, default empty) names response headers a cross-origin page may read besides the ones always exposed, for the headers of routes merged through `ApiServer::start_with`; an entry that is not a valid header name, or is `*`, fails validation with the new `ApiError::InvalidExposeHeader`. `Retry-After` joins the headers always exposed, so a cross-origin page can read how long a `503` asks it to wait. ([#60](https://github.com/featherbitplatform/fbt-lib/pull/60))
@@ -397,6 +399,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security CI: semgrep, cargo-deny, grype and gitleaks (`.github/workflows/security.yml`, `dev/sast.sh`) ([#1](https://github.com/featherbitplatform/fbt-lib/pull/1))
 - Release workflow: tag check against the workspace version, CycloneDX SBOM and a GitHub release with the changelog section (`.github/workflows/release.yml`) ([#1](https://github.com/featherbitplatform/fbt-lib/pull/1))
 
+[0.15.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.15.0
 [0.14.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.14.0
 [0.13.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.13.0
 [0.12.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.12.0
