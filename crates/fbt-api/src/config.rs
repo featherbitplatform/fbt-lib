@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::HeaderValue;
+use axum::http::{HeaderName, HeaderValue};
 
 use crate::ApiError;
 use crate::auth::Authenticator;
@@ -76,6 +76,14 @@ pub struct ApiConfig {
     /// Origins allowed cross-origin requests (CORS), such as
     /// `http://localhost:5173`. Empty (the default) turns CORS off.
     pub cors_origins: Vec<String>,
+    /// Response header names a cross-origin page may read in addition to
+    /// the ones this crate always exposes (`Content-Range`, `Accept-Ranges`,
+    /// `Content-Length`, `Content-Disposition`, `Retry-After`), for headers
+    /// that routes merged through
+    /// [`ApiServer::start_with`](crate::ApiServer::start_with) send. Has no
+    /// effect while [`cors_origins`](Self::cors_origins) is empty; each
+    /// entry must be a valid header name and `*` is refused. Default empty.
+    pub cors_expose_headers: Vec<String>,
     /// When set, the directories every path a request names (save paths,
     /// move targets, creation sources) must be inside. Each must exist.
     /// A path must be absolute, free of `..` and written below a root (as
@@ -157,6 +165,7 @@ impl Default for ApiConfig {
             bind: SocketAddr::from(([127, 0, 0, 1], 8090)),
             auth: Auth::Token(String::new()),
             cors_origins: Vec::new(),
+            cors_expose_headers: Vec::new(),
             allowed_roots: None,
             max_body_bytes: MAX_BODY_BYTES,
             max_streams: 32,
@@ -201,6 +210,20 @@ impl ApiConfig {
             .iter()
             .map(|o| HeaderValue::from_str(o).map_err(|_| ApiError::InvalidOrigin))
             .collect::<Result<Vec<_>, _>>()?;
+        // Checked whatever `cors_origins` holds: an entry that is not a
+        // header name is a config error even while CORS is off.
+        let expose = self
+            .cors_expose_headers
+            .iter()
+            .map(|name| {
+                // `HeaderName::from_bytes` takes `*` as a name; the
+                // wildcard is refused here.
+                if name == "*" {
+                    return Err(ApiError::InvalidExposeHeader);
+                }
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| ApiError::InvalidExposeHeader)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let roots = match &self.allowed_roots {
             None => None,
             Some(roots) => Some(
@@ -218,7 +241,11 @@ impl ApiConfig {
                     .collect::<Result<Arc<[Root]>, ApiError>>()?,
             ),
         };
-        Ok(Validated { origins, roots })
+        Ok(Validated {
+            origins,
+            expose,
+            roots,
+        })
     }
 }
 
@@ -226,6 +253,8 @@ impl ApiConfig {
 pub(crate) struct Validated {
     /// [`ApiConfig::cors_origins`] as header values.
     pub(crate) origins: Vec<HeaderValue>,
+    /// [`ApiConfig::cors_expose_headers`] as header names.
+    pub(crate) expose: Vec<HeaderName>,
     /// [`ApiConfig::allowed_roots`], as given and canonicalised.
     pub(crate) roots: Option<Arc<[Root]>>,
 }
