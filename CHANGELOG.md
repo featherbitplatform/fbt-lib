@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `fbt-api`: `ApiConfig::cors_expose_headers` (`Vec<String>`, default empty) names response headers a cross-origin page may read besides the ones always exposed, for the headers of routes merged through `ApiServer::start_with`; an entry that is not a valid header name, or is `*`, fails validation with the new `ApiError::InvalidExposeHeader`. `Retry-After` joins the headers always exposed, so a cross-origin page can read how long a `503` asks it to wait. ([#60](https://github.com/featherbitplatform/fbt-lib/pull/60))
+
 ## [0.14.0] - 2026-11-30
 
 ### Added

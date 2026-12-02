@@ -368,6 +368,106 @@ async fn cors_preflight_without_token() {
     );
 }
 
+/// The `access-control-expose-headers` value as a browser reads it: split on
+/// `,`, whitespace trimmed, lowercased.
+fn exposed_headers(headers: &hyper::HeaderMap) -> Vec<String> {
+    let value = headers
+        .get("access-control-expose-headers")
+        .expect("CORS on, so the layer sends the header")
+        .to_str()
+        .expect("header names are ASCII");
+    value
+        .split(',')
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// CORS on with nothing but `cors_origins` set: the always-exposed headers —
+/// the four content headers plus `Retry-After` — are readable by the
+/// cross-origin page, and nothing an embedder has not asked for.
+#[tokio::test]
+async fn cors_exposes_retry_after_and_the_fixed_headers() {
+    let (_session, _server, base, token) =
+        api_with(|c| c.cors_origins = vec!["http://ui.example".to_owned()]).await;
+    let req = request(Method::GET, &format!("{base}/api/v1/session"), Some(token))
+        .header(ORIGIN, "http://ui.example")
+        .body(empty())
+        .unwrap();
+    let (status, headers, _) = send(req).await;
+    assert_eq!(status, StatusCode::OK);
+    let exposed = exposed_headers(&headers);
+    for name in [
+        "content-range",
+        "accept-ranges",
+        "content-length",
+        "content-disposition",
+        "retry-after",
+    ] {
+        assert!(
+            exposed.iter().any(|h| h == name),
+            "{name} not in {exposed:?}"
+        );
+    }
+    assert!(
+        !exposed.iter().any(|h| h == "x-embedder-start"),
+        "{exposed:?}"
+    );
+}
+
+/// `cors_expose_headers` entries join the always-exposed list; the configured
+/// names arrive lowercased, as header names are.
+#[tokio::test]
+async fn cors_exposes_the_configured_headers() {
+    let (_session, _server, base, token) = api_with(|c| {
+        c.cors_origins = vec!["http://ui.example".to_owned()];
+        c.cors_expose_headers = vec!["X-Embedder-Start".to_owned(), "x-other".to_owned()];
+    })
+    .await;
+    let req = request(Method::GET, &format!("{base}/api/v1/session"), Some(token))
+        .header(ORIGIN, "http://ui.example")
+        .body(empty())
+        .unwrap();
+    let (status, headers, _) = send(req).await;
+    assert_eq!(status, StatusCode::OK);
+    let exposed = exposed_headers(&headers);
+    for name in [
+        "content-range",
+        "accept-ranges",
+        "content-length",
+        "content-disposition",
+        "retry-after",
+        "x-embedder-start",
+        "x-other",
+    ] {
+        assert!(
+            exposed.iter().any(|h| h == name),
+            "{name} not in {exposed:?}"
+        );
+    }
+}
+
+/// A `cors_expose_headers` entry that is not a valid header name, or is `*`,
+/// refuses the config — whatever `cors_origins` holds: a bad entry is a
+/// config error even while CORS is off.
+#[tokio::test]
+async fn an_invalid_exposed_header_fails_validation() {
+    let session = session().await;
+    for name in ["bad name", "x\ny", "", "*"] {
+        let mut config = test_config();
+        config.cors_origins = vec!["http://ui.example".to_owned()];
+        config.cors_expose_headers = vec![name.to_owned()];
+        let err = router(session.clone(), &config).unwrap_err();
+        assert!(
+            matches!(err, ApiError::InvalidExposeHeader),
+            "{name:?}: {err:?}"
+        );
+    }
+    let mut config = test_config();
+    config.cors_expose_headers = vec!["bad name".to_owned()];
+    let err = router(session, &config).unwrap_err();
+    assert!(matches!(err, ApiError::InvalidExposeHeader), "{err:?}");
+}
+
 #[tokio::test]
 async fn shutdown_stops_serving() {
     let (_session, server, base, token) = api().await;
