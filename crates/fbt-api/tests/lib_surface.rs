@@ -67,6 +67,7 @@ fn config_fields(c: &mut ApiConfig) {
     let _: &mut SocketAddr = &mut c.bind;
     let _: &mut Auth = &mut c.auth;
     let _: &mut Vec<String> = &mut c.cors_origins;
+    let _: &mut Vec<String> = &mut c.cors_expose_headers;
     let _: &mut Option<Vec<PathBuf>> = &mut c.allowed_roots;
     let _: &mut usize = &mut c.max_body_bytes;
     let _: &mut usize = &mut c.max_streams;
@@ -84,6 +85,7 @@ fn variants(a: &Auth, e: &ApiError) -> bool {
             ApiError::EmptyToken
                 | ApiError::InsecureBind
                 | ApiError::InvalidOrigin
+                | ApiError::InvalidExposeHeader
                 | ApiError::InvalidRoot(_)
                 | ApiError::InvalidLimits(..)
                 | ApiError::NoRuntime
@@ -154,6 +156,7 @@ fn defaults() {
     assert_eq!(c.bind, SocketAddr::from(([127, 0, 0, 1], 8090)));
     assert!(matches!(&c.auth, Auth::Token(t) if t.is_empty()));
     assert!(c.cors_origins.is_empty());
+    assert!(c.cors_expose_headers.is_empty());
     assert!(c.allowed_roots.is_none());
     assert_eq!(c.max_body_bytes, 32 << 20);
     assert_eq!(c.max_streams, 32);

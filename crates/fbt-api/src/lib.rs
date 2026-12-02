@@ -117,7 +117,11 @@
 //!   tokens in memory; anything slower belongs in your own login route) and
 //!   runs inside `std::panic::catch_unwind`: a panic gets that request a
 //!   `500` and the server keeps serving.
-//! - **CORS.** Off unless [`ApiConfig::cors_origins`] lists origins.
+//! - **CORS.** Off unless [`ApiConfig::cors_origins`] lists origins; on
+//!   cross-origin answers this crate always exposes `Content-Range`,
+//!   `Accept-Ranges`, `Content-Length`, `Content-Disposition` and
+//!   `Retry-After`, and [`ApiConfig::cors_expose_headers`] names the extra
+//!   headers a cross-origin page may read besides those.
 //! - **`allowed_roots`.** When set, every path a request names (save
 //!   paths, move targets, creation sources) must lie inside a root. The
 //!   check is lexical before it touches the filesystem, so a path must be
@@ -199,9 +203,10 @@ pub use server::ApiServer;
 /// [`ApiError::EmptyToken`] for an empty token, [`ApiError::InsecureBind`]
 /// for [`Auth::Disabled`] with a bind address that is not loopback,
 /// [`ApiError::InvalidOrigin`] for a CORS origin that is not a valid header
-/// value, [`ApiError::InvalidRoot`] for an allowed root that does not
-/// exist, [`ApiError::InvalidLimits`] for a `max_connections` that does not
-/// exceed the stream caps.
+/// value, [`ApiError::InvalidExposeHeader`] for a `cors_expose_headers`
+/// entry that is not a valid header name or is `*`, [`ApiError::InvalidRoot`]
+/// for an allowed root that does not exist, [`ApiError::InvalidLimits`] for a
+/// `max_connections` that does not exceed the stream caps.
 pub fn router(session: Session, config: &ApiConfig) -> Result<axum::Router, ApiError> {
     build_router(
         session,
@@ -352,6 +357,14 @@ pub(crate) fn build_router(
     if validated.origins.is_empty() {
         return Ok(router);
     }
+    let mut expose = vec![
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::CONTENT_LENGTH,
+        header::CONTENT_DISPOSITION,
+        header::RETRY_AFTER,
+    ];
+    expose.extend_from_slice(&validated.expose);
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(validated.origins))
         .allow_methods([
@@ -362,12 +375,7 @@ pub(crate) fn build_router(
             Method::HEAD,
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
-        .expose_headers([
-            header::CONTENT_RANGE,
-            header::ACCEPT_RANGES,
-            header::CONTENT_LENGTH,
-            header::CONTENT_DISPOSITION,
-        ]);
+        .expose_headers(expose);
     Ok(router.layer(cors))
 }
 

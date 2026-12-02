@@ -38,6 +38,10 @@ pub enum ApiError {
     /// valid header value.
     #[error("invalid CORS origin")]
     InvalidOrigin,
+    /// A [`cors_expose_headers`](crate::ApiConfig::cors_expose_headers) entry
+    /// is not a valid header name, or is `*`.
+    #[error("invalid CORS exposed header")]
+    InvalidExposeHeader,
     /// An [`allowed_roots`](crate::ApiConfig::allowed_roots) entry does not
     /// exist or cannot be canonicalised.
     #[error("allowed root {} cannot be used", .0.display())]
