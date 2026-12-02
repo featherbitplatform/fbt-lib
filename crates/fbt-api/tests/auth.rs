@@ -412,6 +412,21 @@ async fn cors_exposes_retry_after_and_the_fixed_headers() {
         !exposed.iter().any(|h| h == "x-embedder-start"),
         "{exposed:?}"
     );
+
+    // The exposed list rides on an error answer too — where `Retry-After`
+    // matters: the same request without the token is a `401`, and its list,
+    // parsed the same way, must carry `retry-after`.
+    let req = request(Method::GET, &format!("{base}/api/v1/session"), None)
+        .header(ORIGIN, "http://ui.example")
+        .body(empty())
+        .unwrap();
+    let (status, headers, _) = send(req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let exposed = exposed_headers(&headers);
+    assert!(
+        exposed.iter().any(|h| h == "retry-after"),
+        "retry-after not in {exposed:?}"
+    );
 }
 
 /// `cors_expose_headers` entries join the always-exposed list; the configured
