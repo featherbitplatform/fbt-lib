@@ -22,6 +22,11 @@
 
 ## seed
 
+`fbt-example seed <torrent> --data DIR` seeds a torrent whose data is already on disk.
+
+- `--data DIR` (the directory holding the torrent's files)
+- `--port N` (TCP port to listen on; default 6881, 0 picks a free one)
+- `--seed-for SECS` (stop after this many seconds; default: until Ctrl-C)
 - `--proxy socks5://[user:pass@]host:port` or `http://[user:pass@]host:port`
 - `--api ADDR --api-token TOKEN` to serve the HTTP API (`fbt-api`) next to the transfer
 

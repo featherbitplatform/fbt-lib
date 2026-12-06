@@ -2,7 +2,7 @@
 
 The everyday API: adding torrents and magnet links, streaming while downloading, rate limits and the cache, resume data, queueing and seed limits, and the crate's feature flags.
 
-## Usage
+## Download a torrent
 
 ```rust
 use fbt::{AddTorrent, Event, EventMask, Metainfo, Session, Settings, TorrentState};
