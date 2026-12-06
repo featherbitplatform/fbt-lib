@@ -1,0 +1,96 @@
+# GitHub Pages: this repo has no docs site, so the site holds only the test
+# coverage report and the badge (the shields.io endpoint in the README reads
+# coverage/badge.json). The coverage job is the same reusable workflow ci.yml
+# calls on pull requests.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time; a running deploy is never cancelled by a newer push.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    uses: ./.github/workflows/coverage.yml
+
+  # Stages site/: the coverage report and badge.json (plus a fallback badge
+  # when the coverage job produced nothing usable) and a static index page.
+  build:
+    needs: coverage
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The floating @v4 tag, like release.yml; .grype.yaml documents why
+      # that is accepted. continue-on-error: the artifact is missing when the
+      # coverage job failed before writing anything.
+      - name: Download the coverage artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          path: site/coverage
+
+      # The endpoint badge must never 404 once the site is up: a missing
+      # report still gets a badge, reading unknown.
+      - name: Fallback badge
+        run: |
+          set -euo pipefail
+          if [ ! -f site/coverage/badge.json ]; then
+            mkdir -p site/coverage
+            printf '%s\n' '{"schemaVersion":1,"label":"coverage","message":"unknown","color":"lightgrey"}' \
+              > site/coverage/badge.json
+          fi
+
+      - name: Write the index page
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          cat > site/index.html <<'HTML'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <title>fbt-lib</title>
+          </head>
+          <body>
+          <h1>fbt-lib</h1>
+          <p>This site holds the test coverage report of fbt-lib.</p>
+          <ul>
+          <li><a href="coverage/html/">Coverage report</a></li>
+          <li><a href="https://github.com/featherbitplatform/fbt-lib">Repository</a></li>
+          </ul>
+          </body>
+          </html>
+          HTML
+          touch site/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  # Needs GitHub Pages with source "GitHub Actions" in the repository settings.
+  # Only a push to main deploys; a workflow_dispatch run only builds.
+  deploy:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

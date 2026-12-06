@@ -42,6 +42,11 @@ cargo test --workspace
 cargo deny --all-features check
 bash dev/check-pure-rust.sh   # pure-rust build has no ring, cc or other C-building crate
 
+# Test coverage: runs the suite once with cargo-llvm-cov and writes an HTML report (target/coverage/html/)
+# and a shields.io badge JSON (target/coverage/badge.json). Needs `cargo install cargo-llvm-cov --locked` and
+# `rustup component add llvm-tools-preview`; CI publishes the report and the badge on GitHub Pages from main
+bash dev/coverage.sh target/coverage
+
 # Outbound audit gate: every outbound socket op in the engine crates reports to the fbt-core
 # audit hook; CHECK_OUTBOUND_SKIP (comma-separated) skips crates not audited yet (none now)
 bash dev/check-outbound.sh
