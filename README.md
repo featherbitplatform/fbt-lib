@@ -12,11 +12,11 @@ A BitTorrent library written from scratch in pure Rust, with an async API on tok
 - **Finding peers:** HTTP(S) and UDP trackers, the Mainline DHT, peer exchange and local service discovery.
 - **Transport:** TCP and uTP on one port, IPv4 and IPv6, MSE/PE encryption, UPnP and NAT-PMP/PCP port mapping, holepunch.
 - **Streaming:** a seekable reader over a file that is still downloading; the pieces it needs next are fetched first.
-- **Running a client:** rate limits, queueing, seed limits, resume data, moving and renaming storage, IP filter and smart ban, web seeds, SOCKS5 and HTTP proxies. Most settings change on a running session.
+- **Running a client:** rate limits, queueing, seed limits, resume data, moving and renaming storage, IP filter and smart ban, web seeds, SOCKS5 and HTTP proxies. Most settings change on a running session. The library writes no state files: resume data and session state are bytes that your program stores.
 - **HTTP API:** `fbt-api` serves torrent control, events and byte-range file streaming over HTTP/JSON, with an OpenAPI document.
-- **Safety:** no `unsafe`. Input from peers, trackers, proxies, web seeds and `.torrent` files is treated as hostile: it is bounded, and it cannot panic the library.
+- **Safety:** no `unsafe`. Input from peers, trackers, proxies, web seeds and `.torrent` files is treated as hostile and bounded, and remote strings are made safe to display.
 
-The library writes no state files. Resume data and session state are bytes that your program stores.
+The complete list, with the BEP numbers, is in [Features](docs/features.md).
 
 ## Getting started
 
@@ -68,6 +68,7 @@ Good to know before you run it: `Settings::default()` turns on the DHT (bootstra
 
 | Guide | What is in it |
 |---|---|
+| [Features](docs/features.md) | Everything the library implements, with the BEP numbers |
 | [Using fbt](docs/usage.md) | Magnet links, streaming, rate limits and the cache, resume data, queueing, feature flags |
 | [Runtime settings](docs/runtime-settings.md) | What can change on a running session, and what each change does to live connections |
 | [Networking](docs/networking.md) | Proxies, IP filter and bans, web seeds, LAN traffic, DHT and encryption defaults |
@@ -78,7 +79,7 @@ Good to know before you run it: `Settings::default()` turns on the DHT (bootstra
 
 ## Crates
 
-`fbt` is the one to depend on. It re-exports the session API from the crates below.
+`fbt` is the one to depend on: it re-exports the public API of the session, metainfo, tracker, bencode and core crates. `fbt-api` is a separate crate you add when you want the HTTP API.
 
 | Crate | Role |
 |---|---|
