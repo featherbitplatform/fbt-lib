@@ -28,8 +28,6 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
       # The floating @v4 tag, like release.yml; .grype.yaml documents why
       # that is accepted. continue-on-error: the artifact is missing when the
       # coverage job failed before writing anything.
@@ -79,7 +77,8 @@ jobs:
           path: site
 
   # Needs GitHub Pages with source "GitHub Actions" in the repository settings.
-  # Only a push to main deploys; a workflow_dispatch run only builds.
+  # Deploys only from main, whether a push or a manual run; a manual run from
+  # another branch only builds.
   deploy:
     needs: build
     if: ${{ !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main' }}

@@ -106,7 +106,10 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 # One test run, mirroring what CI tests (`cargo test --workspace`);
-# cargo-llvm-cov writes the HTML report into <out-dir>/html/.
+# cargo-llvm-cov writes the HTML report into <out-dir>/html/. Unlike that
+# command it runs no doctests (`--doctests` needs nightly), so a line only a
+# doctest exercises counts as uncovered, and the number is measured on Linux
+# only.
 cargo llvm-cov --workspace --locked --html --output-dir "$OUT_DIR"
 
 # Totals from the same run, without re-running the tests.
