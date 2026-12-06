@@ -84,6 +84,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: bash dev/check-pure-rust.sh
 
+  # Line coverage on pull requests only; pushes to main publish the report
+  # and the badge on GitHub Pages (pages.yml runs the same job).
+  coverage:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/coverage.yml
+
   # Live interop against qBittorrent-nox and Transmission (dev/interop/).
   interop:
     name: interop
