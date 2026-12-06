@@ -1,5 +1,7 @@
 # fbt-lib
 
+[![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Ffbt-lib%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/fbt-lib/coverage/html/)
+
 A from-scratch, pure-Rust BitTorrent library with the feature breadth of libtorrent, and an idiomatic async Rust API. It is the engine for featherbittorrent, a future client with a terminal UI, a web UI and media streaming while downloading. It has no UI of its own and runs on macOS, Linux and Windows.
 
 Status: pre-release. Milestone 1 (core download) shipped as v0.1.0. Milestone 2 added the Mainline DHT, magnet links with metadata exchange, MSE/PE encryption and peer exchange (v0.2.0). Milestone 3 added uTP, local and NAT reach, rate limits and a write-back cache (v0.3.0). Milestone 4 added streaming while downloading, with a seekable reader over a torrent that is still downloading (v0.4.0). Milestone 5 added persistence and operations (resume data, queueing, proxies, IP filtering, web seeds and more DHT) (v0.5.0). Milestone 6 added BitTorrent v2 and hybrid torrents (BEP 52) and torrent creation (v0.6.0). Milestone 7 added `fbt-api`, the HTTP/JSON API (v0.7.0). The next release, 0.8.0, hardens rather than adds: idle torrents tick slowly instead of twice a second, remote strings are display-safe, web-seed redirects into the local network are refused, stalled API streams end, and v2 torrents start before their piece layers arrive. Nothing is published to crates.io and the API will change.

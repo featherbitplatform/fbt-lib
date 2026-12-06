@@ -1,0 +1,42 @@
+# Rust line coverage with cargo-llvm-cov. Called by ci.yml (pull requests)
+# and pages.yml (pushes to main publish the report and the badge on GitHub
+# Pages).
+name: coverage
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # cargo-llvm-cov needs llvm-tools (the llvm-profdata/llvm-cov tools).
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure coverage
+        run: bash dev/coverage.sh coverage-out
+
+      # Runs even when the measurement fails, so a partial result is never
+      # lost; the upload tolerates an empty folder.
+      - name: Upload coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage-out
+          if-no-files-found: ignore
