@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-06
+
+### Changed
+
+- No change to the library. CI now measures test coverage and publishes the report and a badge on GitHub Pages. ([#63](https://github.com/featherbitplatform/fbt-lib/pull/63))
+
 ## [0.15.0] - 2026-12-02
 
 ### Added
@@ -399,6 +405,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security CI: semgrep, cargo-deny, grype and gitleaks (`.github/workflows/security.yml`, `dev/sast.sh`) ([#1](https://github.com/featherbitplatform/fbt-lib/pull/1))
 - Release workflow: tag check against the workspace version, CycloneDX SBOM and a GitHub release with the changelog section (`.github/workflows/release.yml`) ([#1](https://github.com/featherbitplatform/fbt-lib/pull/1))
 
+[0.15.1]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.15.1
 [0.15.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.15.0
 [0.14.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.14.0
 [0.13.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.13.0
