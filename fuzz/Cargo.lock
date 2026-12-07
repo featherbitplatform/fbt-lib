@@ -254,8 +254,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "fbt"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "fbt-bencode",
  "fbt-core",
@@ -266,11 +276,13 @@ dependencies = [
 
 [[package]]
 name = "fbt-api"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "axum",
+ "bytes",
  "fbt",
  "futures-util",
+ "http-body",
  "hyper",
  "hyper-util",
  "serde",
@@ -286,24 +298,25 @@ dependencies = [
 
 [[package]]
 name = "fbt-bencode"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "fbt-core"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "rand",
  "sha1",
  "sha2",
  "thiserror",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "fbt-dht"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "ed25519-dalek",
  "fbt-bencode",
@@ -338,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "fbt-metainfo"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "fbt-bencode",
  "fbt-core",
@@ -350,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "fbt-net"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "bytes",
  "fbt-core",
@@ -363,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "fbt-session"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "bitflags",
  "bytes",
@@ -378,6 +391,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "rand",
+ "rustix",
  "sha1",
  "socket2",
  "thiserror",
@@ -388,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "fbt-tracker"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "bytes",
  "fbt-bencode",
@@ -405,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "fbt-utp"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "bytes",
  "fbt-core",
@@ -417,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "fbt-wire"
-version = "0.6.0"
+version = "0.15.2"
 dependencies = [
  "bitflags",
  "bytes",
@@ -660,6 +674,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -781,6 +801,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -824,9 +857,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

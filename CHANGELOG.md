@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-07
+
+### Changed
+
+- The README is now a short overview, and its reference sections moved into guides under `docs/`. ([#66](https://github.com/featherbitplatform/fbt-lib/pull/66))
+
+### Security
+
+- `serde_json` moves from 1.0.154 to 1.0.157, which fixes two advisories published on 2026-12-07: a stack overflow when parsing crafted JSON (RUSTSEC-2026-0650) and a raw value that skips validation (RUSTSEC-2026-0649). ([#67](https://github.com/featherbitplatform/fbt-lib/pull/67))
+
 ## [0.15.1] - 2026-12-06
 
 ### Changed
@@ -405,6 +415,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security CI: semgrep, cargo-deny, grype and gitleaks (`.github/workflows/security.yml`, `dev/sast.sh`) ([#1](https://github.com/featherbitplatform/fbt-lib/pull/1))
 - Release workflow: tag check against the workspace version, CycloneDX SBOM and a GitHub release with the changelog section (`.github/workflows/release.yml`) ([#1](https://github.com/featherbitplatform/fbt-lib/pull/1))
 
+[0.15.2]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.15.2
 [0.15.1]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.15.1
 [0.15.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.15.0
 [0.14.0]: https://github.com/featherbitplatform/fbt-lib/releases/tag/v0.14.0
