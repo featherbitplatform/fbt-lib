@@ -24,7 +24,7 @@ Add the facade crate as a git dependency, pinned to a release tag:
 
 ```toml
 [dependencies]
-fbt = { git = "https://github.com/featherbitplatform/fbt-lib", tag = "v0.15.1" }
+fbt = { git = "https://github.com/featherbitplatform/fbt-lib", tag = "v0.15.2" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
